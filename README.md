@@ -23,10 +23,14 @@
 # 1. 全局安装 CLI
 npm install -g self-evolving-workflow
 
-# 2. 在项目根目录安装 Skill（支持 codex / claude / agy / all）
-evolve skill install --scope project --host agy --yes
+# 2. 在项目根目录安装 Skill（支持 evolve 隔离目录 / codex / claude / agy / all）
+evolve skill install --scope project --host evolve --yes
 
-# 或导出/安装为各宿主原生插件包（Claude Code / Codex / Antigravity）
+# 团队协作推荐：将 .evolve/ 逐项软链接到宿主目录并写入 .git/info/exclude（与项目已有 skill 共存）
+evolve skill link --host agy --install-hook
+
+# 或直接安装到指定宿主 / 导出为原生插件包（Claude Code / Codex / Antigravity）
+evolve skill install --scope project --host agy --yes
 evolve skill install --plugin --scope project --host all --yes
 
 # 快速安装 / 一键自动检测并更新已安装的项目级与用户级 Skill 及插件（默认含 --upgrade --prune --yes）

@@ -22,6 +22,7 @@ import {
   bundlePackageVersion, exportPlugins, installPlugins, installSkills, installStatus, installWorkflow,
   pluginStatus, syncProjectSkills, updateWorkflow, workflowDocument, workflowDocuments,
 } from './workflow-install.js';
+import { linkHelp, manageSkillLinkHooks, manageSkillLinks } from './workflow-link.js';
 
 const string = { type: 'string' } as const;
 const strings = { type: 'string', multiple: true } as const;
@@ -39,6 +40,7 @@ const options = {
   stream: bool, timeout: string, force: bool, 'delete-branch': bool, branch: string, 'base-ref': string,
   project: string, global: bool, apply: bool, 'knowhow-only': bool,
   scope: string, host: string, skill: strings, yes: bool, upgrade: bool, prune: bool, plugin: bool,
+  'agent-fallback': string, 'all-worktrees': bool, 'if-configured': bool, 'install-hook': bool, quiet: bool,
   all: bool,
 } as const;
 
@@ -53,9 +55,10 @@ const usage = [
   'evolve run artifact-read <run> <alias> --session <id> [--scope <Wiki scope JSON>]',
   'evolve run decide <decision-id> --verdict proceed|fix|escalate --summary <text> [--confidence <0-100>] [--target-step <step-id>] [--evidence <ref>] --session <id> [--actor <id>]',
   'evolve run task controller|add|update|delete|list --session <id> --run <id>',
-  'evolve update [<package>...] [--plugin] [--scope project|user] [--host codex|claude|agy|all] [--force]',
-  'evolve skill install|upgrade|update|sync [<package>...] [--plugin] [--scope project|user] [--host codex|claude|agy|all] [--path <dir>] [--yes]',
-  'evolve skill status [--plugin] [--scope project|user] [--host codex|claude|agy|all]',
+  'evolve update [<package>...] [--plugin] [--scope project|user] [--host evolve|codex|claude|agy|all] [--force]',
+  'evolve skill install|upgrade|update|sync [<package>...] [--plugin] [--scope project|user] [--host evolve|codex|claude|agy|all] [--path <dir>] [--yes]',
+  'evolve skill status [--plugin] [--scope project|user] [--host evolve|codex|claude|agy|all]',
+  'evolve skill link [apply|status|remove|hook] [--host codex|claude|agy|all] [--mode entries|dir] [--agent-fallback skip|hardlink] [--all-worktrees] [--install-hook]',
   'evolve skill validate|workflows [show <id>]',
   'evolve history collect|list|search|show [options]',
   'evolve agent exec <prompt> --to codex|agy|claude --mode analysis|write [--worktree <name> | --isolate] [--agent-session <id>] [--stream]',
@@ -365,6 +368,10 @@ async function runWorkflowCli(argv: string[]) {
     process.stdout.write(agentHelp + '\n');
     return;
   }
+  if (group === 'skill' && (action === 'link' || action === 'unlink') && (values.help || args[0] === 'help')) {
+    process.stdout.write(linkHelp + '\n');
+    return;
+  }
   if (!group || values.help) {
     process.stdout.write(usage + '\n\n' + knowledgeHelp('evolve'));
     return;
@@ -456,6 +463,35 @@ async function runWorkflowCli(argv: string[]) {
       return print(values.plugin
         ? pluginStatus(root, { scope: installScope(), host: values.host })
         : installStatus(root, { scope: installScope(), host: values.host }));
+    }
+    if (action === 'link' || action === 'unlink') {
+      if (action === 'link' && args[0] === 'hook') {
+        if (args.length > 2) throw new InputError(linkHelp);
+        const hookAction = select(args[1] ?? 'install', ['install', 'status', 'remove'] as const, 'link hook action');
+        const res = manageSkillLinkHooks(root, hookAction);
+        if (!values.quiet) print(res);
+        return;
+      }
+      if (args.length > 1) throw new InputError(linkHelp);
+      const rawSub = action === 'unlink' ? 'remove' : (args[0] ?? 'apply');
+      const linkAction = rawSub === 'unlink' ? 'remove' : select(rawSub, ['apply', 'status', 'remove'] as const, 'link action');
+      const linkMode = values.mode === undefined
+        ? undefined
+        : select(values.mode, ['entries', 'dir'] as const, 'link mode');
+      const agentFallback = values['agent-fallback'] === undefined
+        ? undefined
+        : select(values['agent-fallback'], ['skip', 'hardlink'] as const, 'agent fallback');
+      const res = manageSkillLinks(root, linkAction, {
+        host: values.host,
+        mode: linkMode,
+        agentFallback,
+        allWorktrees: Boolean(values['all-worktrees']),
+        ifConfigured: Boolean(values['if-configured']),
+        installHook: Boolean(values['install-hook']),
+        quiet: Boolean(values.quiet),
+      });
+      if (!values.quiet) print(res);
+      return;
     }
     if (action === 'validate') {
       if (values.all) {

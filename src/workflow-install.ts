@@ -1,4 +1,3 @@
-import { createHash } from 'node:crypto';
 import {
   cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync,
   readdirSync, realpathSync, renameSync, rmSync, writeFileSync,
@@ -9,6 +8,10 @@ import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parse as parseYaml } from 'yaml';
 import { EVOLVE_DIR, InputError, evolveDir } from './common.js';
+import {
+  contentSha256, directorySha256, hasManagedLinksInHost, isManagedLinkContainer, isManagedLinkEntry,
+  refreshManagedSkillLinksAfterUpdate,
+} from './workflow-link.js';
 import { workflowName } from './workflow-names.js';
 
 const bundle = fileURLToPath(new URL('../', import.meta.url));
@@ -50,6 +53,7 @@ const instructionEndMarker = '<!-- evolve:instructions:end -->';
 
 type InstallScope = 'project' | 'user';
 export type InstallHost = keyof typeof hosts;
+export type ProjectInstallHost = InstallHost | 'evolve';
 export const installHosts = Object.keys(hosts) as InstallHost[];
 
 interface InstallOptions {
@@ -108,7 +112,7 @@ interface InstalledSkillRecord {
 
 interface TargetManifestRecord {
   scope: InstallScope;
-  host: InstallHost | null;
+  host: ProjectInstallHost | null;
   skills_dir: string;
   agents_dir?: string;
   instructions: string;
@@ -139,12 +143,17 @@ interface InstallManifest {
 }
 
 interface InstallTarget {
-  host: InstallHost | undefined;
+  host: ProjectInstallHost | undefined;
   target: string;
   skillsDir: string;
   agentsDir: string;
   instructions: string;
   skillsLabel: string;
+}
+
+function isRegularDirectory(path: string): boolean {
+  const info = lstatSync(path, { throwIfNoEntry: false });
+  return Boolean(info && !info.isSymbolicLink() && info.isDirectory());
 }
 
 interface WorkflowDocument {
@@ -163,27 +172,6 @@ export function bundlePackageVersion(): string {
     cachedPackageVersion = '0.0.0';
   }
   return cachedPackageVersion;
-}
-
-function directorySha256(rootDir: string): string {
-  const hash = createHash('sha256');
-  const walk = (dir: string, prefix: string) => {
-    const entries = readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      const full = join(dir, entry.name);
-      const rel = prefix ? `${prefix}/${entry.name}` : entry.name;
-      if (entry.isSymbolicLink()) continue;
-      if (entry.isDirectory()) {
-        hash.update(`dir:${rel}\n`);
-        walk(full, rel);
-      } else if (entry.isFile()) {
-        hash.update(`file:${rel}\n`);
-        hash.update(readFileSync(full));
-      }
-    }
-  };
-  walk(rootDir, '');
-  return hash.digest('hex');
 }
 
 function skillVersion(skillDir: string): string {
@@ -355,11 +343,7 @@ function shippedAgents() {
     .sort();
 }
 
-function contentSha256(content: Buffer | string): string {
-  return createHash('sha256').update(content).digest('hex');
-}
-
-function agentFileExtension(host: InstallHost | undefined): '.toml' | '.md' {
+function agentFileExtension(host: ProjectInstallHost | undefined): '.toml' | '.md' {
   return host === 'codex' ? '.toml' : '.md';
 }
 
@@ -396,7 +380,7 @@ function parseAgentMarkdown(raw: string) {
   return { frontmatter, tools, body };
 }
 
-function renderAgentForHost(name: string, host: InstallHost | undefined) {
+function renderAgentForHost(name: string, host: ProjectInstallHost | undefined) {
   const sourcePath = join(agentsSource, `${name}.md`);
   const raw = readFileSync(sourcePath, 'utf8');
   const { frontmatter, tools, body } = parseAgentMarkdown(raw);
@@ -448,6 +432,20 @@ export function parseInstallHosts(value: string): InstallHost[] {
     throw new InputError(`Choose ${installHosts.join(', ')} or all`);
   }
   return installHosts.filter(host => selected.includes(host));
+}
+
+function parseInstallTargets(value: string, scope: InstallScope): ProjectInstallHost[] {
+  const normalized = value.trim().toLowerCase();
+  if (normalized === 'all') return [...installHosts];
+  const selected = normalized.split(',').map(item => item.trim()).filter(Boolean);
+  if (scope === 'user' && selected.includes('evolve')) {
+    throw new InputError('Host "evolve" (.evolve/skills) is only supported for project scope');
+  }
+  const allowed: readonly ProjectInstallHost[] = scope === 'project' ? ['evolve', ...installHosts] : installHosts;
+  if (!selected.length || selected.some(host => !allowed.includes(host as ProjectInstallHost))) {
+    throw new InputError(`Choose ${allowed.join(', ')} or all`);
+  }
+  return allowed.filter(host => selected.includes(host));
 }
 
 function validatePruneDirectory(base: string, targetDir: string, label = 'Skills') {
@@ -735,14 +733,14 @@ export function installSkills(root: string, requested: string[], hostArg?: strin
   if (!hostArg) {
     return installSkillsToTarget(projectRootTarget(root), 'project', root, requested, options);
   }
-  const selectedHosts = parseInstallHosts(hostArg);
+  const selectedHosts = parseInstallTargets(hostArg, 'project');
   if (selectedHosts.length === 1) {
-    const target = scopeAndHost(root, 'project', selectedHosts[0]);
+    const target = resolveScopeTarget(root, 'project', selectedHosts[0]);
     const result = installSkillsToTarget(target, 'project', root, requested, options);
     return { ...result, host: target.host, skills_dir: target.skillsDir };
   }
   const targets = selectedHosts.map(host => {
-    const target = scopeAndHost(root, 'project', host);
+    const target = resolveScopeTarget(root, 'project', host);
     const result = installSkillsToTarget(target, 'project', root, requested, options);
     return { host: target.host, skills_dir: target.skillsDir, ...result };
   });
@@ -825,6 +823,18 @@ function projectRootTarget(root: string): InstallTarget {
   };
 }
 
+function projectEvolveTarget(root: string): InstallTarget {
+  const target = evolveDir(root);
+  return {
+    host: 'evolve',
+    target,
+    skillsDir: join(target, 'skills'),
+    agentsDir: join(target, 'agents'),
+    instructions: join(root, 'AGENTS.md'),
+    skillsLabel: '.evolve/skills/',
+  };
+}
+
 function scopeAndHost(root: string, scope: InstallScope, host: InstallHost): InstallTarget {
   const config = hosts[host][scope];
   const base = scope === 'project' ? root : homedir();
@@ -839,14 +849,26 @@ function scopeAndHost(root: string, scope: InstallScope, host: InstallHost): Ins
   };
 }
 
-// Several project hosts share AGENTS.md. Retain the paths of all installed targets.
+function resolveScopeTarget(root: string, scope: InstallScope, host: ProjectInstallHost): InstallTarget {
+  if (host === 'evolve') {
+    if (scope !== 'project') throw new InputError('Host "evolve" (.evolve/skills) is only supported for project scope');
+    return projectEvolveTarget(root);
+  }
+  return scopeAndHost(root, scope, host);
+}
+
+// Several project hosts share AGENTS.md. Retain the paths of all installed targets (ignoring managed local links).
 function activeInstructionLabels(root: string, scope: InstallScope, path: string, requested: string[]): string[] {
   const targets = [
-    ...(scope === 'project' ? [projectRootTarget(root)] : []),
+    ...(scope === 'project' ? [projectEvolveTarget(root), projectRootTarget(root)] : []),
     ...installHosts.map(host => scopeAndHost(root, scope, host)),
   ];
   return [...new Set([...requested, ...targets.filter(target =>
-    target.instructions === path && existsSync(target.skillsDir)).map(target => target.skillsLabel)])];
+    target.instructions === path
+    && (scope === 'user'
+      ? isRegularDirectory(target.skillsDir)
+      : (!isManagedTargetLinkedOnly(target, root) && hasEvolveSkillFiles(target.skillsDir, root))),
+  ).map(target => target.skillsLabel)])];
 }
 
 function managedInstructionStatus(path: string, labels: string[]): 'missing' | 'custom' | 'outdated' | 'up_to_date' {
@@ -862,7 +884,12 @@ function managedInstructionStatus(path: string, labels: string[]): 'missing' | '
   return block === buildManagedInstructions(labels, '\n') ? 'up_to_date' : 'outdated';
 }
 
-function targetAgentStatuses(target: InstallTarget, record: TargetManifestRecord | undefined): SkillInstallStatus[] {
+function targetAgentStatuses(
+  root: string,
+  scope: InstallScope,
+  target: InstallTarget,
+  record: TargetManifestRecord | undefined,
+): SkillInstallStatus[] {
   const shipped = shippedAgents();
   const shippedSet = new Set(shipped);
   const trackedAgents = record?.agents ?? {};
@@ -871,7 +898,8 @@ function targetAgentStatuses(target: InstallTarget, record: TargetManifestRecord
   return names.flatMap<SkillInstallStatus>(name => {
     const dest = join(target.agentsDir, `${name}${ext}`);
     const info = lstatSync(dest, { throwIfNoEntry: false });
-    const onDisk = Boolean(info && !info.isSymbolicLink() && info.isFile());
+    const isManagedHardlink = scope === 'project' && isManagedLinkEntry(dest, root, 'agents');
+    const onDisk = Boolean(info && !info.isSymbolicLink() && info.isFile() && !isManagedHardlink);
     const tracked = trackedAgents[name];
     if (!shippedSet.has(name)) {
       if (!onDisk && !tracked) return [];
@@ -917,14 +945,18 @@ export function installStatus(root: string, options: { scope?: InstallScope; hos
 
   let targets: InstallTarget[];
   if (options.host) {
-    targets = parseInstallHosts(options.host).map(host => scopeAndHost(root, scope, host));
+    targets = parseInstallTargets(options.host, scope).map(host => resolveScopeTarget(root, scope, host));
   } else if (scope === 'user') {
     targets = installHosts.map(host => scopeAndHost(root, scope, host));
   } else {
-    const allProjectTargets = [projectRootTarget(root), ...installHosts.map(host => scopeAndHost(root, scope, host))];
-    const active = allProjectTargets.filter(target =>
-      Boolean(manifest.targets[resolve(target.skillsDir)]) || existsSync(target.skillsDir) || existsSync(target.agentsDir),
-    );
+    const allProjectTargets = [projectEvolveTarget(root), projectRootTarget(root), ...installHosts.map(host => scopeAndHost(root, scope, host))];
+    const active = allProjectTargets.filter(target => {
+      if (isManagedTargetLinkedOnly(target, root)) return false;
+      const recorded = Boolean(manifest.targets[resolve(target.skillsDir)]);
+      return recorded
+        || hasEvolveSkillFiles(target.skillsDir, root)
+        || hasEvolveAgentFiles(target.agentsDir, target.host, root);
+    });
     targets = active.length ? active : [projectRootTarget(root)];
   }
 
@@ -935,7 +967,13 @@ export function installStatus(root: string, options: { scope?: InstallScope; hos
     const names = [...new Set([...shipped, ...Object.keys(trackedSkills), ...retiredShippedSkills])].sort();
     const skills = names.flatMap<SkillInstallStatus>(name => {
       const dest = join(target.skillsDir, name);
-      const onDisk = existsSync(join(dest, 'SKILL.md'));
+      const destInfo = lstatSync(dest, { throwIfNoEntry: false });
+      const onDisk = Boolean(
+        destInfo
+        && !destInfo.isSymbolicLink()
+        && destInfo.isDirectory()
+        && existsSync(join(dest, 'SKILL.md')),
+      );
       const tracked = trackedSkills[name];
       if (!shippedSet.has(name)) {
         if (!onDisk && !tracked) return [];
@@ -972,7 +1010,7 @@ export function installStatus(root: string, options: { scope?: InstallScope; hos
         bundle_sha256: bundleHash,
       }];
     });
-    const agents = targetAgentStatuses(target, record);
+    const agents = targetAgentStatuses(root, scope, target, record);
     return {
       ...(target.host ? { host: target.host } : {}),
       root: target.target,
@@ -1035,7 +1073,7 @@ export async function installWorkflow(root: string, options: InstallOptions) {
   }
   const shipped = shippedSkills();
   let scope: InstallScope = options.scope ?? 'project';
-  let selectedHosts = options.host === undefined ? undefined : parseInstallHosts(options.host);
+  let selectedHosts: ProjectInstallHost[] | undefined = options.host === undefined ? undefined : parseInstallTargets(options.host, scope);
   let useProjectRoot = false;
   let requested = options.skill ?? [];
   if (!options.yes) {
@@ -1052,12 +1090,12 @@ export async function installWorkflow(root: string, options: InstallOptions) {
       }
       if (!selectedHosts) {
         if (scope === 'project') {
-          const answer = (await ui.question('Host [1] Codex (.codex), [2] Claude (.claude), [3] Agy (.agents), [4] All or [5] Generic (skills/) [3]? ')).trim() || '3';
-          if (!['1', '2', '3', '4', '5'].includes(answer)) {
-            throw new InputError('Choose Codex (1), Claude (2), Agy (3), All (4) or Generic (5)');
+          const answer = (await ui.question('Host [1] Evolve (.evolve/skills), [2] Agy (.agents), [3] Codex (.codex), [4] Claude (.claude), [5] All or [6] Generic (skills/) [1]? ')).trim() || '1';
+          if (!['1', '2', '3', '4', '5', '6'].includes(answer)) {
+            throw new InputError('Choose Evolve (1), Agy (2), Codex (3), Claude (4), All (5) or Generic (6)');
           }
-          if (answer === '5') useProjectRoot = true;
-          else selectedHosts = answer === '1' ? ['codex'] : answer === '2' ? ['claude'] : answer === '3' ? ['agy'] : [...installHosts];
+          if (answer === '6') useProjectRoot = true;
+          else selectedHosts = answer === '1' ? ['evolve'] : answer === '2' ? ['agy'] : answer === '3' ? ['codex'] : answer === '4' ? ['claude'] : [...installHosts];
         } else {
           const answer = (await ui.question('Host [1] Codex, [2] Claude, [3] Agy or [4] All [1]? ')).trim() || '1';
           if (!['1', '2', '3', '4'].includes(answer)) throw new InputError('Choose Codex (1), Claude (2), Agy (3) or All (4)');
@@ -1066,7 +1104,7 @@ export async function installWorkflow(root: string, options: InstallOptions) {
       }
       const targets = useProjectRoot
         ? [projectRootTarget(root)]
-        : selectedHosts!.map(host => scopeAndHost(root, scope, host));
+        : selectedHosts!.map(host => resolveScopeTarget(root, scope, host));
       if (!requested.length) {
         process.stdout.write(shipped.map((name, index) => {
           const present = targets.every(entry => existsSync(join(entry.skillsDir, name, 'SKILL.md')));
@@ -1096,7 +1134,7 @@ export async function installWorkflow(root: string, options: InstallOptions) {
   const targets = useProjectRoot
     ? [projectRootTarget(root)]
     : selectedHosts
-      ? selectedHosts.map(host => scopeAndHost(root, scope, host))
+      ? selectedHosts.map(host => resolveScopeTarget(root, scope, host))
       : scope === 'project'
         ? [projectRootTarget(root)]
         : [scopeAndHost(root, scope, 'codex')];
@@ -1114,7 +1152,7 @@ export async function installWorkflow(root: string, options: InstallOptions) {
   return {
     status: 'installed',
     scope,
-    hosts: targetResults.map(item => item.host).filter((item): item is InstallHost => Boolean(item)),
+    hosts: targetResults.map(item => item.host).filter((item): item is ProjectInstallHost => Boolean(item)),
     targets: targetResults.map(({ skillsLabel: _label, ...item }) => item),
     skills,
     installed: [...new Set(targetResults.flatMap(item => item.installed))],
@@ -1531,16 +1569,18 @@ export function syncProjectSkills(
   const filePath = manifestPath(resolvedRoot, scope);
   const manifest = readManifest(filePath);
   const hostList = options.host
-    ? parseInstallHosts(options.host)
-    : installHosts.filter(host => {
-        const target = scopeAndHost(resolvedRoot, scope, host);
-        return Boolean(manifest.targets[resolve(target.skillsDir)]) || existsSync(target.skillsDir);
+    ? parseInstallTargets(options.host, scope)
+    : ([...(scope === 'project' ? (['evolve'] as const) : []), ...installHosts]).filter(host => {
+        const target = resolveScopeTarget(resolvedRoot, scope, host);
+        if (scope === 'project' && isManagedTargetLinkedOnly(target, resolvedRoot)) return false;
+        return Boolean(manifest.targets[resolve(target.skillsDir)])
+          || (scope === 'project' ? hasEvolveSkillFiles(target.skillsDir, resolvedRoot) : isRegularDirectory(target.skillsDir));
       });
-  const selectedHosts = hostList.length ? hostList : [...installHosts];
+  const selectedHosts: ProjectInstallHost[] = hostList.length ? hostList : [...installHosts];
   const now = new Date().toISOString();
 
   const targetResults = selectedHosts.map(host => {
-    const target = scopeAndHost(resolvedRoot, scope, host);
+    const target = resolveScopeTarget(resolvedRoot, scope, host);
     const skillsDir = target.skillsDir;
     if (lstatSync(skillsDir, { throwIfNoEntry: false })?.isSymbolicLink()) throw new InputError('Use a regular skills directory');
     mkdirSync(skillsDir, { recursive: true });
@@ -1789,42 +1829,90 @@ export function pluginStatus(root: string, options: { scope?: InstallScope; host
   };
 }
 
-function hasEvolveSkillFiles(skillsDir: string): boolean {
-  if (!existsSync(skillsDir)) return false;
+function hasEvolveSkillFiles(skillsDir: string, root?: string): boolean {
+  if (!isRegularDirectory(skillsDir)) return false;
+  if (root && isManagedLinkContainer(skillsDir, root, 'skills')) return false;
   for (const name of [...shippedSkills(), ...retiredShippedSkills]) {
-    if (existsSync(join(skillsDir, name, 'SKILL.md'))) return true;
+    const dest = join(skillsDir, name);
+    const info = lstatSync(dest, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isDirectory()) continue;
+    if (root && isManagedLinkEntry(dest, root, 'skills')) continue;
+    if (existsSync(join(dest, 'SKILL.md'))) return true;
   }
   return false;
 }
 
-function hasEvolveAgentFiles(agentsDir: string, host: InstallHost | undefined): boolean {
-  if (!existsSync(agentsDir)) return false;
+function hasEvolveAgentFiles(agentsDir: string, host: ProjectInstallHost | undefined, root?: string): boolean {
+  if (!isRegularDirectory(agentsDir)) return false;
+  if (root && isManagedLinkContainer(agentsDir, root, 'agents')) return false;
   const ext = agentFileExtension(host);
   for (const name of shippedAgents()) {
-    if (existsSync(join(agentsDir, `${name}${ext}`))) return true;
+    const dest = join(agentsDir, `${name}${ext}`);
+    const info = lstatSync(dest, { throwIfNoEntry: false });
+    if (!info || info.isSymbolicLink() || !info.isFile()) continue;
+    if (root && isManagedLinkEntry(dest, root, 'agents')) continue;
+    return true;
   }
   return false;
 }
 
-function detectScopeTargets(root: string, scope: InstallScope, hostFilter?: InstallHost[]) {
+function isManagedTargetLinkedOnly(target: InstallTarget, root: string): boolean {
+  if (isManagedLinkContainer(target.skillsDir, root, 'skills') || isManagedLinkContainer(target.agentsDir, root, 'agents')) {
+    return true;
+  }
+  if (!target.host || target.host === 'evolve') return false;
+  return hasManagedLinksInHost(root, target.host);
+}
+
+function detectScopeTargets(root: string, scope: InstallScope, hostFilter?: readonly ProjectInstallHost[]) {
   const manifest = readManifest(manifestPath(root, scope));
-  const hostsToCheck = hostFilter ?? [...installHosts];
   const skillTargets: InstallTarget[] = [];
 
-  if (scope === 'project' && !hostFilter) {
-    const rootTarget = projectRootTarget(root);
-    if (resolve(rootTarget.skillsDir) !== resolve(source)) {
-      const recorded = Boolean(manifest.targets[resolve(rootTarget.skillsDir)]);
-      if (recorded || hasEvolveSkillFiles(rootTarget.skillsDir) || hasEvolveAgentFiles(rootTarget.agentsDir, undefined)) {
-        skillTargets.push(rootTarget);
+  if (scope === 'project') {
+    if (!hostFilter || hostFilter.includes('evolve')) {
+      const evolveTarget = projectEvolveTarget(root);
+      const recorded = Boolean(manifest.targets[resolve(evolveTarget.skillsDir)]);
+      if (
+        !isManagedTargetLinkedOnly(evolveTarget, root)
+        && (
+          recorded
+          || hasEvolveSkillFiles(evolveTarget.skillsDir, root)
+          || hasEvolveAgentFiles(evolveTarget.agentsDir, 'evolve', root)
+        )
+      ) {
+        skillTargets.push(evolveTarget);
+      }
+    }
+    if (!hostFilter) {
+      const rootTarget = projectRootTarget(root);
+      if (resolve(rootTarget.skillsDir) !== resolve(source)) {
+        const recorded = Boolean(manifest.targets[resolve(rootTarget.skillsDir)]);
+        if (
+          !isManagedTargetLinkedOnly(rootTarget, root)
+          && (
+            recorded
+            || hasEvolveSkillFiles(rootTarget.skillsDir, root)
+            || hasEvolveAgentFiles(rootTarget.agentsDir, undefined, root)
+          )
+        ) {
+          skillTargets.push(rootTarget);
+        }
       }
     }
   }
 
+  const hostsToCheck: InstallHost[] = hostFilter
+    ? hostFilter.filter((host): host is InstallHost => host !== 'evolve')
+    : [...installHosts];
+
   for (const host of hostsToCheck) {
     const target = scopeAndHost(root, scope, host);
+    if (scope === 'project' && isManagedTargetLinkedOnly(target, root)) continue;
     const recorded = Boolean(manifest.targets[resolve(target.skillsDir)]);
-    if (recorded || existsSync(target.skillsDir) || existsSync(target.agentsDir)) {
+    const hasFiles = scope === 'project'
+      ? (hasEvolveSkillFiles(target.skillsDir, root) || hasEvolveAgentFiles(target.agentsDir, host, root))
+      : (isRegularDirectory(target.skillsDir) || isRegularDirectory(target.agentsDir));
+    if (recorded || hasFiles) {
       skillTargets.push(target);
     }
   }
@@ -1850,12 +1938,17 @@ export function updateWorkflow(root: string, options: UpdateOptions = {}) {
   const resolvedRoot = resolve(root);
   const requestedSkills = options.skill ?? [];
   const selectedSkills = selectSkills(shippedSkills(), requestedSkills);
-  const requestedHosts = options.host === undefined ? undefined : parseInstallHosts(options.host);
+  const requestedHosts: ProjectInstallHost[] | undefined = options.host === undefined
+    ? undefined
+    : parseInstallTargets(options.host, options.scope ?? 'project');
   const scopesToScan: InstallScope[] = options.scope ? [options.scope] : ['project', 'user'];
 
   const plan = new Map<InstallScope, { skillTargets: InstallTarget[]; pluginHosts: InstallHost[] }>();
   for (const scope of scopesToScan) {
-    const detected = detectScopeTargets(resolvedRoot, scope, requestedHosts);
+    const scopeHosts = scope === 'user' && requestedHosts
+      ? requestedHosts.filter((host): host is InstallHost => host !== 'evolve')
+      : requestedHosts;
+    const detected = detectScopeTargets(resolvedRoot, scope, scopeHosts);
     plan.set(scope, {
       skillTargets: options.plugin ? [] : detected.skillTargets,
       pluginHosts: detected.pluginHosts,
@@ -1872,9 +1965,9 @@ export function updateWorkflow(root: string, options: UpdateOptions = {}) {
     if (requestedHosts) {
       for (const host of requestedHosts) {
         if (options.plugin) {
-          if (!entry.pluginHosts.includes(host)) entry.pluginHosts.push(host);
-        } else if (!entry.skillTargets.some(item => item.host === host) && !entry.pluginHosts.includes(host)) {
-          entry.skillTargets.push(scopeAndHost(resolvedRoot, options.scope, host));
+          if (host !== 'evolve' && !entry.pluginHosts.includes(host)) entry.pluginHosts.push(host);
+        } else if (!entry.skillTargets.some(item => item.host === host) && (host === 'evolve' || !entry.pluginHosts.includes(host))) {
+          entry.skillTargets.push(resolveScopeTarget(resolvedRoot, options.scope, host));
         }
       }
     } else if (entry.skillTargets.length === 0 && entry.pluginHosts.length === 0) {
@@ -1885,19 +1978,21 @@ export function updateWorkflow(root: string, options: UpdateOptions = {}) {
       } else {
         const rootTarget = projectRootTarget(resolvedRoot);
         if (resolve(rootTarget.skillsDir) === resolve(source)) {
-          throw new InputError('Specify --host codex|claude|agy|all when updating project scope inside the source repository');
+          throw new InputError('Specify --host evolve|codex|claude|agy|all when updating project scope inside the source repository');
         }
         entry.skillTargets.push(rootTarget);
       }
     }
   } else if (requestedHosts && !hasDetectedTargets) {
+    const hasEvolve = requestedHosts.includes('evolve');
     const projectDetected = resolve(resolvedRoot) !== resolve(bundle) ? detectScopeTargets(resolvedRoot, 'project') : undefined;
-    const targetScope: InstallScope = projectDetected && (projectDetected.skillTargets.length > 0 || projectDetected.pluginHosts.length > 0)
+    const targetScope: InstallScope = hasEvolve
+      || (projectDetected && (projectDetected.skillTargets.length > 0 || projectDetected.pluginHosts.length > 0))
       ? 'project'
       : 'user';
     const entry = plan.get(targetScope)!;
-    if (options.plugin) entry.pluginHosts.push(...requestedHosts);
-    else entry.skillTargets.push(...requestedHosts.map(host => scopeAndHost(resolvedRoot, targetScope, host)));
+    if (options.plugin) entry.pluginHosts.push(...requestedHosts.filter((host): host is InstallHost => host !== 'evolve'));
+    else entry.skillTargets.push(...requestedHosts.map(host => resolveScopeTarget(resolvedRoot, targetScope, host)));
   } else if (!hasDetectedTargets) {
     const entry = plan.get('user')!;
     if (options.plugin) entry.pluginHosts.push(...installHosts);
@@ -1906,7 +2001,7 @@ export function updateWorkflow(root: string, options: UpdateOptions = {}) {
 
   const skillTargetResults: Array<{
     scope: InstallScope;
-    host?: InstallHost;
+    host?: ProjectInstallHost;
     root: string;
     skills_dir: string;
     instructions: string;
@@ -1960,6 +2055,11 @@ export function updateWorkflow(root: string, options: UpdateOptions = {}) {
     }
   }
 
+  const touchedProjectSource = skillTargetResults.some(
+    item => item.scope === 'project' && (item.host === 'evolve' || item.host === undefined),
+  );
+  const refreshedLinks = touchedProjectSource ? refreshManagedSkillLinksAfterUpdate(resolvedRoot) : null;
+
   const touchedScopes = scopesToScan.filter(scope => {
     const entry = plan.get(scope);
     return Boolean(entry && (entry.skillTargets.length > 0 || entry.pluginHosts.length > 0));
@@ -1984,5 +2084,6 @@ export function updateWorkflow(root: string, options: UpdateOptions = {}) {
       upgraded: pluginTargetResults.filter(item => item.action_status === 'upgraded').map(item => `${item.scope}:${item.host}`),
       kept: pluginTargetResults.filter(item => item.action_status === 'kept').map(item => `${item.scope}:${item.host}`),
     },
+    ...(refreshedLinks ? { links: refreshedLinks } : {}),
   };
 }

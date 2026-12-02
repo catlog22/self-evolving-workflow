@@ -137,6 +137,7 @@ export function readWorkflowLink(root: string, skill: WorkflowSkill, from: strin
 
 export const projectSkillRoots = [
   'skills',
+  '.evolve/skills',
   '.agents/skills',
   '.codex/skills',
   '.claude/skills',
