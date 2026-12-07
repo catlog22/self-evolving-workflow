@@ -162,6 +162,12 @@ export class PanelTriageService {
           constraints: constraintsCount,
           references: referencesCount,
           episodic: episodicCount,
+          episodicByTier: {
+            hot: lint.summary.episodic_hot,
+            warm: lint.summary.episodic_warm,
+            fuzzy: lint.summary.episodic_fuzzy,
+            deep: lint.summary.episodic_deep,
+          },
           pendingChanges,
           openConflicts,
           openReminders,
