@@ -547,3 +547,43 @@ test('panel HTTP API supports v0.11 memory tiers, topics, fuzzy drill-down, and 
   assert.ok(hitFuzzy);
   assert.ok(Array.isArray(hitFuzzy.expandedMembers) && hitFuzzy.expandedMembers.length >= 1);
 });
+
+test('GET /api/v1/overview restricts episodicByTier to requested project or global scope', async t => {
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+  const { MemoryStore, defaultMemoryDbPath } = await import('../dist/memory.js');
+
+  const projMem = new MemoryStore(defaultMemoryDbPath(root));
+  const globMem = new MemoryStore(defaultMemoryDbPath(globalRoot));
+  try {
+    await projMem.create({
+      id: 'proj-hot-1',
+      content: 'Project hot episodic record for scope isolation test',
+      tier: 'hot',
+    });
+    const gRec = await globMem.create({
+      id: 'glob-warm-1',
+      content: 'Global warm episodic record for scope isolation test',
+    });
+    globMem.setTier(gRec.id, 'warm');
+  } finally {
+    projMem.close();
+    globMem.close();
+  }
+
+  const server = createPanelServer(root, { port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  const projOverview = await apiJson(url, token, '/api/v1/overview?scope=project');
+  assert.equal(projOverview.status, 200, projOverview.raw);
+  assert.deepEqual(projOverview.body.counts.episodicByTier, { hot: 1, warm: 0, fuzzy: 0, deep: 0 });
+
+  const globOverview = await apiJson(url, token, '/api/v1/overview?scope=global');
+  assert.equal(globOverview.status, 200, globOverview.raw);
+  assert.deepEqual(globOverview.body.counts.episodicByTier, { hot: 0, warm: 1, fuzzy: 0, deep: 0 });
+
+  const localOverview = await apiJson(url, token, '/api/v1/overview?scope=local');
+  assert.equal(localOverview.status, 200, localOverview.raw);
+  assert.deepEqual(localOverview.body.counts.episodicByTier, { hot: 1, warm: 1, fuzzy: 0, deep: 0 });
+});
