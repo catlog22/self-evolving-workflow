@@ -30,6 +30,7 @@ import {
   readReminders,
 } from '../memory-reminders.js';
 import { discoverHostTranscripts } from '../memory-history.js';
+import { matchesCloseoutStateFilter, type CloseoutJobStateFilter } from '../native-closeout.js';
 import { nativeCloseoutProject, readEvolveSessions, readNativeCloseoutJobs } from '../runtime/session-queries.js';
 import { closeoutDbPath, listWikiChanges } from '../wiki-change.js';
 import type { PanelContextManager } from './context.js';
@@ -194,16 +195,18 @@ export class PanelTriageService {
     }
   }
 
-  getTriage(workspace?: string): PanelTriageDto {
+  getTriage(workspace?: string, options?: { closeoutState?: CloseoutJobStateFilter }): PanelTriageDto {
     const ctx = this.manager.openKnowledge({ root: workspace, writable: false, scope: 'local' });
     try {
       const pendingChanges = listWikiChanges(ctx.projectWiki)
         .filter(change => change.state === 'pending')
         .map(mapWikiChange);
+      const closeoutJobs = readNativeCloseoutJobs(ctx.root)
+        .filter(job => matchesCloseoutStateFilter(job, options?.closeoutState));
       return {
         reminders: readReminders(ctx.root, false),
         unharvested: findUnharvestedSessions(ctx.root),
-        closeoutJobs: readNativeCloseoutJobs(ctx.root),
+        closeoutJobs,
         hookJobs: readMemoryHookJobs(ctx.root),
         pendingChanges,
         conflicts: listConflicts(ctx.root, { status: 'unresolved', limit: 200 }),

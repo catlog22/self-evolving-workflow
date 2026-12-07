@@ -10,6 +10,7 @@ import type { CandidateRouteState } from '../closeout.js';
 import type { HistoryEntryRole } from '../history/transcript-adapters.js';
 import type { MemoryConfigScope, MemoryHost } from '../memory-config.js';
 import type { ConsolidationMode } from '../memory-consolidate.js';
+import { normalizeCloseoutStateFilter } from '../native-closeout.js';
 import type { AgentMode, AgentSessionStatus, WorktreeSpec } from '../orchestrator/types.js';
 import { normalizeKnowledgeScope, type PanelServerOptions } from './context.js';
 import { createPanelServices, type PanelServices } from './index.js';
@@ -239,7 +240,9 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
     })],
     ['/api/v1/overview', (url, ws) => services.triage.getOverview(normalizeKnowledgeScope(qStr(url, 'scope')), ws)],
     ['/api/v1/workspaces', () => ({ current: services.manager.getRoot(), workspaces: services.manager.listWorkspaces() })],
-    ['/api/v1/triage', (_url, ws) => services.triage.getTriage(ws)],
+    ['/api/v1/triage', (url, ws) => services.triage.getTriage(ws, {
+      closeoutState: normalizeCloseoutStateFilter(qStr(url, 'closeoutState')),
+    })],
     ['/api/v1/kb/list', (url, ws) => services.kb.listRecords({
       scope: normalizeKnowledgeScope(qStr(url, 'scope')),
       kind: qStr(url, 'kind') as KnowledgeKind | undefined,

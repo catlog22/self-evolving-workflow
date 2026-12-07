@@ -293,8 +293,9 @@ export function createEvolveMcpServer(options: McpAppServerOptions = {}): Evolve
   }, args => ({ current: services.manager.selectWorkspace(args.root) }));
 
   registerAppOnly('evolve_app_triage', 'Load triage inbox', {
+    closeoutState: z.enum(['all', 'open', 'pending', 'running', 'failed', 'done']).optional(),
     workspace: z.string().optional(),
-  }, args => services.triage.getTriage(args.workspace), true);
+  }, args => services.triage.getTriage(args.workspace, { closeoutState: args.closeoutState }), true);
 
   registerAppOnly('evolve_app_reminder_ack', 'Acknowledge reminder', {
     id: z.string().optional(),

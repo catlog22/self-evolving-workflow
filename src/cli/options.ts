@@ -43,7 +43,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb reminders [ack [id]]                   List or acknowledge knowledge/evolution reminders
   kb hook-jobs [retry [id]]                 Inspect background extraction jobs or retry failures
   kb hook-worker                          Drain queued hook events without host stdin
-  kb closeouts                            Inspect durable Session closeout jobs
+  kb closeouts                            Inspect durable Session closeout jobs (--state open|pending|running|failed|done|all)
   kb doctor                               Inspect hooks, model configuration and knowledge backlog (--llm probes the model)
   kb storage                              Preview legacy database migration (--apply to migrate)
   kb feedback <id>                        Record actual use of a read entry (--reads, --outcome, --evidence)
@@ -74,6 +74,7 @@ Options:
   --scope <scope>       project: project only; global: user knowledge only; local: both (default)
   --kind <kind>         episodic, reference or constraint
   --status <status>     active, deprecated, needs_review or all
+  --state <state>       Filter closeout jobs: open, pending, running, failed, done or all
   --task <kind>         Filter applicability; maps to episodic scene
   --path <path>         Filter applicable file/dir paths (repeatable)
   --category <cat>      Filter formal knowledge categories (repeatable)
@@ -195,6 +196,7 @@ export const knowledgeOptions = {
   'requires-routing': { type: 'boolean' },
   'skill-intent': { type: 'boolean' },
   status: { type: 'string' },
+  state: { type: 'string' },
   'record-only': { type: 'boolean' },
   evidence: { type: 'string', multiple: true },
   entry: { type: 'string' },
