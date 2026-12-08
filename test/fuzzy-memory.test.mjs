@@ -774,3 +774,186 @@ test('consolidateMemories honors read-promotion cooldown before multi-parent reu
   assert.equal(memory.getExact('deadbeef'), undefined);
   assert.equal(memory.getExact('deadbeef0001')?.id, 'deadbeef0001');
 });
+
+test('commitFuzzyConsolidation isolates creation_token check, re-activates archived fuzzy IDs, checks member topic, and reports skipped dryRun conflicts', async t => {
+  let memory;
+  const dir = await makeTempDir(t, 'evolve-fuzzy-minor-guards-', () => memory?.close());
+  const dbPath = join(dir, 'memory.db');
+  memory = new MemoryStore(dbPath);
+  const { DatabaseSync } = await import('../dist/common.js');
+
+  // 1) 构造初始模糊簇
+  const seeds = [
+    'gRPC keepalive ping interval prevents idle NAT timeout drops across ingress load balancers',
+    'gRPC keepalive permit without calls must be aligned between client channel and server policy',
+    'gRPC keepalive max connection age jitter avoids synchronized reconnect storms during deploys',
+  ];
+  for (let i = 0; i < seeds.length; i++) {
+    await memory.create({
+      id: `grpc-seed-${i + 1}`,
+      content: seeds[i],
+      topic: 'grpc-keepalive',
+      tags: ['grpc', 'keepalive'],
+    });
+  }
+  const initial = await consolidateMemories(memory, { mode: 'extractive', minClusterSize: 3, forceFold: true });
+  assert.equal(initial.summary.fuzzy_created, 1);
+  const fuzzyId = initial.actions[0].fuzzyId;
+
+  // 2) 独立验证 creation_token：保持 created_at / version / content / topic / tags / foldedMemberIds 全相同，仅改变 creation_token
+  const oldSnapshot = memory.getFuzzyCommitSnapshot(fuzzyId);
+  assert.ok(oldSnapshot);
+  assert.ok(oldSnapshot.expectedFuzzy.creationToken);
+  const rawDb = new DatabaseSync(dbPath);
+  try {
+    rawDb.prepare(`UPDATE memory_records SET creation_token = ? WHERE id = ?`)
+      .run('replaced-creation-token-only', fuzzyId);
+  } finally {
+    rawDb.close();
+  }
+  const newSnapshot = memory.getFuzzyCommitSnapshot(fuzzyId);
+  assert.ok(newSnapshot);
+  assert.equal(newSnapshot.expectedFuzzy.version, oldSnapshot.expectedFuzzy.version);
+  assert.equal(newSnapshot.expectedFuzzy.createdAt, oldSnapshot.expectedFuzzy.createdAt);
+  assert.equal(newSnapshot.expectedFuzzy.content, oldSnapshot.expectedFuzzy.content);
+  assert.equal(newSnapshot.expectedFuzzy.topic, oldSnapshot.expectedFuzzy.topic);
+  assert.deepEqual(newSnapshot.expectedFuzzy.tags, oldSnapshot.expectedFuzzy.tags);
+  assert.deepEqual(newSnapshot.expectedFuzzy.foldedMemberIds, oldSnapshot.expectedFuzzy.foldedMemberIds);
+  assert.notEqual(newSnapshot.expectedFuzzy.creationToken, oldSnapshot.expectedFuzzy.creationToken);
+
+  const rejectedByToken = await memory.commitFuzzyConsolidation({
+    fuzzyInput: {
+      id: fuzzyId,
+      content: 'Attempted commit using stale creation token',
+      type: 'fuzzy_summary',
+      tier: 'fuzzy',
+      recordKind: 'fuzzy',
+      topic: oldSnapshot.expectedFuzzy.topic,
+      tags: [...oldSnapshot.expectedFuzzy.tags],
+    },
+    expectedFuzzy: oldSnapshot.expectedFuzzy,
+    expectedMembers: [],
+  });
+  assert.equal(rejectedByToken.committed, false);
+  assert.equal(rejectedByToken.reason, 'fuzzy_missing_or_changed');
+
+  const acceptedWithNewToken = await memory.commitFuzzyConsolidation({
+    fuzzyInput: {
+      id: fuzzyId,
+      content: 'Committed with matching creation token',
+      type: 'fuzzy_summary',
+      tier: 'fuzzy',
+      recordKind: 'fuzzy',
+      topic: newSnapshot.expectedFuzzy.topic,
+      tags: [...newSnapshot.expectedFuzzy.tags],
+    },
+    expectedFuzzy: newSnapshot.expectedFuzzy,
+    expectedMembers: [],
+  });
+  assert.equal(acceptedWithNewToken.committed, true);
+
+  // 3) expectNewFuzzy 对带首尾空格的活跃同 ID 记录仍拒绝，但允许重新激活已归档的同 ID 模糊壳
+  const paddedActiveReject = await memory.commitFuzzyConsolidation({
+    fuzzyInput: {
+      id: `  ${fuzzyId}  `,
+      content: 'Duplicate active fuzzy with whitespace padding',
+      type: 'fuzzy_summary',
+      tier: 'fuzzy',
+      recordKind: 'fuzzy',
+      topic: 'grpc-keepalive',
+      tags: ['grpc', 'keepalive'],
+    },
+    expectNewFuzzy: true,
+    expectedMembers: [],
+  });
+  assert.equal(paddedActiveReject.committed, false);
+  assert.equal(paddedActiveReject.reason, 'fuzzy_missing_or_changed');
+
+  // 通过 promote 触发模糊壳自动归档，再重新强制成簇，应成功重用同 ID 并换发新 creation_token
+  memory.get('grpc-seed-1', { trackUsage: true });
+  memory.get('grpc-seed-2', { trackUsage: true });
+  assert.equal(memory.getExact(fuzzyId)?.status, 'archived');
+  const archivedToken = newSnapshot.expectedFuzzy.creationToken;
+
+  const reconsolidated = await consolidateMemories(memory, {
+    mode: 'extractive',
+    minClusterSize: 3,
+    forceFold: true,
+    nowMs: Date.now() + 30 * DAY_MS,
+  });
+  assert.equal(reconsolidated.summary.fuzzy_created, 1);
+  assert.equal(reconsolidated.actions[0].fuzzyId, fuzzyId);
+  const reactivated = memory.getFuzzyCommitSnapshot(fuzzyId);
+  assert.ok(reactivated);
+  assert.equal(reactivated.record.status, 'active');
+  assert.equal(reactivated.foldedMemberIds.length, 3);
+  assert.notEqual(reactivated.expectedFuzzy.creationToken, archivedToken, 'Reactivated archived fuzzy must get a fresh creation_token');
+
+  // 4) dryRun 检出冲突导致低于 minClusterSize 被跳过时，仍应在 llm_conflicts_detected 报告冲突
+  const conflictSeeds = [
+    'Kafka consumer rebalance cooperative sticky assignor avoids full partition stop-the-world pauses',
+    'Kafka consumer rebalance max poll interval should exceed worst-case batch processing latency',
+    'Kafka consumer rebalance session timeout must stay above heartbeat interval by at least 3x',
+  ];
+  for (let i = 0; i < conflictSeeds.length; i++) {
+    await memory.create({
+      id: `kafka-dry-${i + 1}`,
+      content: conflictSeeds[i],
+      topic: 'kafka-rebalance',
+      tags: ['kafka', 'rebalance'],
+    });
+  }
+  const dryConflictReport = await consolidateMemories(memory, {
+    mode: 'llm',
+    dryRun: true,
+    minClusterSize: 3,
+    forceFold: true,
+    upgradeExtractiveWithLlm: false,
+    llm: {
+      async chat() {
+        return JSON.stringify({
+          topic: 'kafka-rebalance',
+          tags: ['kafka', 'rebalance'],
+          summary: 'Skipped due to conflict.',
+          conflict_ids: ['kafka-dry-1', 'kafka-dry-2'],
+        });
+      },
+    },
+  });
+  assert.equal(dryConflictReport.summary.fuzzy_created, 0);
+  assert.equal(dryConflictReport.llm_conflicts_detected.length, 1);
+  assert.deepEqual(dryConflictReport.llm_conflicts_detected[0].member_ids, ['kafka-dry-1', 'kafka-dry-2']);
+
+  // 5) 成员在 LLM 等待期间通过 updateClassification 修改 topic（不递增 version）时，守卫返回 members_changed 并重试排除
+  await memory.create({
+    id: 'kafka-dry-4',
+    content: 'Kafka consumer rebalance static group membership prevents needless churn during rolling restarts',
+    topic: 'kafka-rebalance',
+    tags: ['kafka', 'rebalance'],
+  });
+  let topicRaceCalls = 0;
+  const topicRaceReport = await consolidateMemories(memory, {
+    mode: 'llm',
+    minClusterSize: 3,
+    forceFold: true,
+    upgradeExtractiveWithLlm: false,
+    llm: {
+      async chat() {
+        topicRaceCalls++;
+        if (topicRaceCalls === 1) {
+          memory.updateClassification('kafka-dry-4', { topic: 'kafka-ops-manual' });
+        }
+        return JSON.stringify({
+          topic: 'kafka-rebalance',
+          tags: ['kafka', 'rebalance'],
+          summary: `Kafka rebalance pass ${topicRaceCalls}.`,
+          conflict_ids: [],
+        });
+      },
+    },
+  });
+  assert.equal(topicRaceCalls, 2, 'Member topic edit during LLM call must trigger members_changed retry');
+  assert.equal(topicRaceReport.summary.fuzzy_created, 1);
+  assert.notEqual(memory.getExact('kafka-dry-4')?.tier, 'deep');
+  assert.equal(memory.getExact('kafka-dry-4')?.topic, 'kafka-ops-manual');
+});

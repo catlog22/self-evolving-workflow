@@ -916,6 +916,10 @@ export async function consolidateMemories(
       if (detectedConflictIds?.length) {
         const conflictSet = new Set(detectedConflictIds);
         accepted = members.filter(m => !conflictSet.has(m.id));
+        if (dryRun) {
+          // dryRun 不落盘也不重试，立即保留所有检出的冲突，确保调用方可见导致跳过的冲突原因。
+          llmConflictsDetected.push({ fuzzy_topic: llmResult.topic, member_ids: [...detectedConflictIds] });
+        }
       }
       const dates = accepted
         .map(m => (m.createdAt || m.updatedAt || '').slice(0, 10))
@@ -953,9 +957,9 @@ export async function consolidateMemories(
   };
 
   const recordCommittedConflicts = (topic: string, conflictIds?: readonly string[]) => {
-    if (!conflictIds?.length) return;
+    if (dryRun || !conflictIds?.length) return;
     llmConflictsDetected.push({ fuzzy_topic: topic, member_ids: [...conflictIds] });
-    if (!dryRun && options.telemetryRoot && conflictIds.length >= 2) {
+    if (options.telemetryRoot && conflictIds.length >= 2) {
       upsertConflict(options.telemetryRoot, {
         leftId: conflictIds[0],
         rightId: conflictIds[1],
@@ -977,6 +981,7 @@ export async function consolidateMemories(
     version: member.version,
     content: member.content,
     tier: member.tier,
+    topic: member.topic ?? '',
     ...(member.cooldownUntil ? { cooldownUntil: member.cooldownUntil } : {}),
   });
 

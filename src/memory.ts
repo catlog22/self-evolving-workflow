@@ -194,6 +194,7 @@ export interface ExpectedMemberSnapshot {
   version: number;
   content: string;
   tier: MemoryTier;
+  topic?: string;
   cooldownUntil?: string;
 }
 
@@ -684,7 +685,7 @@ export class MemoryStore {
           SELECT m.id AS memberId
           FROM memory_fuzzy_members fm
           JOIN memory_records m ON m.key = fm.member_key
-          WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active'
+          WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active' AND m.record_kind = 'atomic'
           ORDER BY m.id ASC
         `).all(memoryKey) as Array<{ memberId: string }>).map(item => item.memberId)
       : [];
@@ -712,12 +713,19 @@ export class MemoryStore {
     let failureReason: FuzzyConsolidationCommitResult['reason'];
     let changedMemberIds: string[] = [];
 
+    const normalizedFuzzyId = typeof input.fuzzyInput.id === 'string'
+      ? input.fuzzyInput.id.trim()
+      : undefined;
+
     const saved = await this.writeMany(
       [input.fuzzyInput],
       (db) => {
-        if (input.expectNewFuzzy) {
-          const targetId = input.fuzzyInput.id;
-          if (targetId && db.prepare('SELECT 1 FROM memory_records WHERE namespace = ? AND id = ?').get(this.namespace, targetId)) {
+        if (input.expectNewFuzzy && normalizedFuzzyId) {
+          const existing = db.prepare(
+            'SELECT status FROM memory_records WHERE namespace = ? AND id = ?',
+          ).get(this.namespace, normalizedFuzzyId) as { status: string } | undefined;
+          // 仅拒绝并发创建/已存在的活跃同 ID 记录；已归档的同 ID 模糊壳允许同一簇再次变冷时重新成簇激活。
+          if (existing && existing.status === 'active') {
             failureReason = 'fuzzy_missing_or_changed';
             return false;
           }
@@ -758,13 +766,13 @@ export class MemoryStore {
               SELECT m.id AS memberId
               FROM memory_fuzzy_members fm
               JOIN memory_records m ON m.key = fm.member_key
-              WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active'
-              ORDER BY m.id ASC
+              WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active' AND m.record_kind = 'atomic'
             `).all(latestFuzzy.key) as Array<{ memberId: string }>).map(item => item.memberId);
-            const expectedFoldedIds = [...new Set(input.expectedFuzzy.foldedMemberIds)].sort();
+            const currentFoldedSet = new Set(currentFoldedIds);
+            const expectedFoldedSet = new Set(input.expectedFuzzy.foldedMemberIds);
             if (
-              currentFoldedIds.length !== expectedFoldedIds.length
-              || currentFoldedIds.some((id, idx) => id !== expectedFoldedIds[idx])
+              currentFoldedSet.size !== expectedFoldedSet.size
+              || [...expectedFoldedSet].some(id => !currentFoldedSet.has(id))
             ) {
               failureReason = 'fuzzy_membership_changed';
               return false;
@@ -783,7 +791,7 @@ export class MemoryStore {
         }
 
         const selectMember = db.prepare(
-          `SELECT status, record_kind AS recordKind, tier, cooldown_until AS cooldownUntil, version, content
+          `SELECT status, record_kind AS recordKind, tier, topic, cooldown_until AS cooldownUntil, version, content
            FROM memory_records WHERE namespace = ? AND id = ?`,
         );
         const changed: string[] = [];
@@ -792,11 +800,14 @@ export class MemoryStore {
             status: string;
             recordKind: string;
             tier: string;
+            topic: string | null;
             cooldownUntil: string | null;
             version: number;
             content: string;
           } | undefined;
           const latestCooldown = latest?.cooldownUntil ?? undefined;
+          const topicMismatch = expected.topic !== undefined
+            && (latest?.topic ?? '').trim() !== expected.topic.trim();
           if (
             !latest
             || latest.status !== 'active'
@@ -804,6 +815,7 @@ export class MemoryStore {
             || Number(latest.version) !== expected.version
             || latest.content !== expected.content
             || normalizeMemoryTier(latest.tier, 'atomic') !== expected.tier
+            || topicMismatch
             || latestCooldown !== (expected.cooldownUntil ?? undefined)
           ) {
             changed.push(expected.id);
@@ -896,6 +908,8 @@ export class MemoryStore {
           tags_json=excluded.tags_json, synthesis_mode=excluded.synthesis_mode,
           tier_updated_at=CASE WHEN memory_records.tier != excluded.tier THEN excluded.tier_updated_at ELSE COALESCE(memory_records.tier_updated_at, excluded.tier_updated_at) END,
           cooldown_until=excluded.cooldown_until,
+          creation_token=CASE WHEN memory_records.status != 'active' AND excluded.status = 'active' THEN excluded.creation_token ELSE memory_records.creation_token END,
+          created_at=CASE WHEN memory_records.status != 'active' AND excluded.status = 'active' THEN excluded.created_at ELSE memory_records.created_at END,
           source_ids=excluded.source_ids, updated_at=excluded.updated_at,
           version=memory_records.version+1, vector=excluded.vector, dimensions=excluded.dimensions
         WHERE (memory_records.content, memory_records.type, memory_records.scene, memory_records.session,
