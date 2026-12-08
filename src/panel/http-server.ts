@@ -410,14 +410,35 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
       normalizeKnowledgeScope(body.scope),
       ws,
     )],
-    ['/api/v1/kb/consolidate', (body, _url, ws) => services.kb.consolidate({
-      scope: body.scope === 'global' ? 'global' : 'project',
-      mode: asString(body.mode) as ConsolidationMode | undefined,
-      dryRun: body.dryRun === true,
-      minClusterSize: typeof body.minClusterSize === 'number' ? body.minClusterSize : undefined,
-      maxFuzzyParents: typeof body.maxFuzzyParents === 'number' ? body.maxFuzzyParents : undefined,
-      forceFold: body.forceFold === true,
-    }, ws)],
+    ['/api/v1/kb/consolidate', (body, _url, ws) => {
+      const rawScope = body.scope;
+      if (rawScope !== undefined && rawScope !== null && rawScope !== '' && rawScope !== 'project' && rawScope !== 'global') {
+        throw new InputError('scope must be project or global');
+      }
+      if (body.mode !== undefined && (typeof body.mode !== 'string' || !body.mode.trim())) {
+        throw new InputError('Invalid consolidate mode (expected auto, extractive or llm)');
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new InputError('dryRun must be a boolean');
+      }
+      if (body.forceFold !== undefined && typeof body.forceFold !== 'boolean') {
+        throw new InputError('forceFold must be a boolean');
+      }
+      if (body.minClusterSize !== undefined && typeof body.minClusterSize !== 'number') {
+        throw new InputError('minClusterSize must be an integer between 2 and 50');
+      }
+      if (body.maxFuzzyParents !== undefined && typeof body.maxFuzzyParents !== 'number') {
+        throw new InputError('maxFuzzyParents must be an integer between 1 and 10');
+      }
+      return services.kb.consolidate({
+        scope: rawScope === 'global' ? 'global' : 'project',
+        mode: typeof body.mode === 'string' ? body.mode.trim() as ConsolidationMode : undefined,
+        dryRun: body.dryRun === true,
+        minClusterSize: body.minClusterSize,
+        maxFuzzyParents: body.maxFuzzyParents,
+        forceFold: body.forceFold === true,
+      }, ws);
+    }],
     ['/api/v1/wiki/propose', (body, _url, ws) => services.kb.proposeChange(
       body as unknown as ProposeWikiChangeInput,
       ws,

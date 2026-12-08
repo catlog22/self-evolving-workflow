@@ -239,7 +239,12 @@ export class PanelKbService {
     const { CodeGraph } = await import('../code.js');
     const ctx = this.manager.openKnowledge({ root: workspace, writable: Boolean(input.trackUsage), scope: input.scope ?? 'local' });
     try {
-      const wantCode = input.from !== 'kb' && (input.scope ?? 'local') !== 'global';
+      const hasMemoryScopedFilter = Boolean(
+        input.tier !== undefined || input.recordKind !== undefined ||
+        input.topic !== undefined || input.tag !== undefined || input.withinFuzzyId !== undefined,
+      );
+      const wantCode = (input.from !== undefined ? input.from !== 'kb' : !hasMemoryScopedFilter)
+        && (input.scope ?? 'local') !== 'global';
       const code = wantCode && CodeGraph.hasReadyIndex(ctx.root) ? new CodeGraph(ctx.root) : undefined;
       return await unifiedSearch(
         { kb: ctx.kb, code },

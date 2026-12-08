@@ -889,6 +889,7 @@ export async function consolidateMemories(
     exactValues: string[];
     synthesisMode: MemorySynthesisMode;
     acceptedMembers: MemoryRecord[];
+    detectedConflictIds?: string[];
     fallbackReason?: string;
   }> => {
     const derived = deriveClusterTaxonomy(members, featureMap, docFreq, allActiveAtomics.length, preferredTopic);
@@ -911,25 +912,10 @@ export async function consolidateMemories(
     try {
       const llmResult = await synthesizeWithLlm(options.llm, members, derived.topic, derived.tags);
       let accepted = members;
-      if (llmResult.conflict_ids.length) {
-        const conflictSet = new Set(llmResult.conflict_ids);
+      const detectedConflictIds = llmResult.conflict_ids.length ? [...llmResult.conflict_ids] : undefined;
+      if (detectedConflictIds?.length) {
+        const conflictSet = new Set(detectedConflictIds);
         accepted = members.filter(m => !conflictSet.has(m.id));
-        llmConflictsDetected.push({ fuzzy_topic: llmResult.topic, member_ids: llmResult.conflict_ids });
-        if (!dryRun && options.telemetryRoot && llmResult.conflict_ids.length >= 2) {
-          upsertConflict(options.telemetryRoot, {
-            leftId: llmResult.conflict_ids[0],
-            rightId: llmResult.conflict_ids[1],
-            leftKind: 'memory',
-            rightKind: 'memory',
-            scope,
-            relation: 'conflict',
-            reason: `Detected semantic contradiction during fuzzy consolidation (${llmResult.topic})`,
-            score: 0.85,
-            detectedBy: 'kb_consolidate',
-            evidence: llmResult.conflict_ids,
-            now: nowIso,
-          });
-        }
       }
       const dates = accepted
         .map(m => (m.createdAt || m.updatedAt || '').slice(0, 10))
@@ -950,6 +936,7 @@ export async function consolidateMemories(
         exactValues: acceptedExacts,
         synthesisMode: 'llm',
         acceptedMembers: accepted,
+        ...(detectedConflictIds ? { detectedConflictIds } : {}),
       };
     } catch (error) {
       if (mode === 'llm') throw error;
@@ -965,6 +952,26 @@ export async function consolidateMemories(
     }
   };
 
+  const recordCommittedConflicts = (topic: string, conflictIds?: readonly string[]) => {
+    if (!conflictIds?.length) return;
+    llmConflictsDetected.push({ fuzzy_topic: topic, member_ids: [...conflictIds] });
+    if (!dryRun && options.telemetryRoot && conflictIds.length >= 2) {
+      upsertConflict(options.telemetryRoot, {
+        leftId: conflictIds[0],
+        rightId: conflictIds[1],
+        leftKind: 'memory',
+        rightKind: 'memory',
+        scope,
+        relation: 'conflict',
+        reason: `Detected semantic contradiction during fuzzy consolidation (${topic})`,
+        score: 0.85,
+        detectedBy: 'kb_consolidate',
+        evidence: [...conflictIds],
+        now: nowIso,
+      });
+    }
+  };
+
   const toMemberSnapshot = (member: MemoryRecord): ExpectedMemberSnapshot => ({
     id: member.id,
     version: member.version,
@@ -975,12 +982,12 @@ export async function consolidateMemories(
 
   const isFreshFoldMemberUsable = (member: MemoryRecord): boolean => {
     if (member.status !== 'active' || member.recordKind !== 'atomic') return false;
-    if (foldedMemberParentCounts.has(member.id)) return true;
-    if (member.tier === 'deep') return false;
     if (!options.forceFold && member.cooldownUntil) {
       const untilMs = Date.parse(member.cooldownUntil);
       if (Number.isFinite(untilMs) && untilMs > nowMs) return false;
     }
+    if (foldedMemberParentCounts.has(member.id)) return true;
+    if (member.tier === 'deep') return false;
     return true;
   };
 
@@ -989,28 +996,30 @@ export async function consolidateMemories(
   for (const [fuzzyId, addedIds] of absorbAdditions) {
     const fuzzy = activeFuzzies.find(f => f.id === fuzzyId);
     if (!fuzzy) continue;
-    touchedExistingFuzzyIds.add(fuzzyId);
-    const existingIds = fuzzyExistingMemberIds.get(fuzzyId) ?? [];
-    const existingIdSet = new Set(existingIds);
-    const combinedIds = [...new Set([...existingIds, ...addedIds])];
-    const excludedIds = new Set<string>();
+    const plannedExistingIds = fuzzyExistingMemberIds.get(fuzzyId) ?? [];
+    const excludedAddedIds = new Set<string>();
 
     for (let attempt = 0; attempt < 2; attempt++) {
-      const latestFuzzy = dryRun ? fuzzy : memory.get(fuzzyId, { trackUsage: false });
+      const snapshot = dryRun ? undefined : memory.getFuzzyCommitSnapshot(fuzzyId);
+      const latestFuzzy = dryRun ? fuzzy : snapshot?.record;
       if (!latestFuzzy || latestFuzzy.status !== 'active' || latestFuzzy.recordKind !== 'fuzzy') break;
 
-      const memberRecords = combinedIds
-        .filter(id => !excludedIds.has(id))
-        .map(id => (dryRun ? (candidateById.get(id) ?? memory.get(id, { trackUsage: false })) : memory.get(id, { trackUsage: false })))
-        .filter((item): item is MemoryRecord => {
-          if (!item || item.status !== 'active' || item.recordKind !== 'atomic') return false;
-          if (!dryRun && !existingIdSet.has(item.id) && !isFreshFoldMemberUsable(item)) return false;
-          return true;
-        });
+      const currentFoldedIds = dryRun ? plannedExistingIds : snapshot!.foldedMemberIds;
+      const currentFoldedSet = new Set(currentFoldedIds);
+
+      const existingMemberRecords = currentFoldedIds
+        .map(id => (dryRun ? (candidateById.get(id) ?? memory.getExact(id)) : memory.getExact(id)))
+        .filter((item): item is MemoryRecord => Boolean(item && item.status === 'active' && item.recordKind === 'atomic'));
+
+      const freshAddedRecords = [...new Set(addedIds)]
+        .filter(id => !currentFoldedSet.has(id) && !excludedAddedIds.has(id))
+        .map(id => (dryRun ? (candidateById.get(id) ?? memory.getExact(id)) : memory.getExact(id)))
+        .filter((item): item is MemoryRecord => Boolean(item && (dryRun || isFreshFoldMemberUsable(item))));
+      if (!freshAddedRecords.length) break;
+
+      const memberRecords = [...existingMemberRecords, ...freshAddedRecords];
       if (memberRecords.length < minClusterSize) break;
-      const availableRecordIds = new Set(memberRecords.map(m => m.id));
-      const remainingAddedIds = addedIds.filter(id => availableRecordIds.has(id));
-      if (!remainingAddedIds.length) break;
+      const remainingAddedIds = freshAddedRecords.map(m => m.id);
 
       const synth = await synthesizeCluster(memberRecords, latestFuzzy.topic);
       if (synth.acceptedMembers.length < minClusterSize) break;
@@ -1036,7 +1045,10 @@ export async function consolidateMemories(
             exactValues: synth.exactValues,
             sourceMessageIds: [...new Set([...latestFuzzy.sourceMessageIds, ...synth.acceptedMembers.flatMap(m => m.sourceMessageIds)])].slice(0, 100),
           },
-          expectedFuzzy: { id: latestFuzzy.id, version: latestFuzzy.version },
+          expectedFuzzy: {
+            ...snapshot!.expectedFuzzy,
+            foldedMemberIds: existingMemberRecords.map(m => m.id),
+          },
           expectedMembers: synth.acceptedMembers.map(toMemberSnapshot),
           linkMemberIds: acceptedAdded,
           foldMembers: true,
@@ -1048,8 +1060,16 @@ export async function consolidateMemories(
           now: nowIso,
         });
         if (!commit.committed) {
-          if (commit.reason === 'members_changed' && attempt === 0 && commit.changedMemberIds?.length) {
-            for (const changedId of commit.changedMemberIds) excludedIds.add(changedId);
+          if (attempt === 0 && commit.reason === 'fuzzy_membership_changed') {
+            continue;
+          }
+          if (attempt === 0 && commit.reason === 'members_changed' && commit.changedMemberIds?.length) {
+            for (const changedId of commit.changedMemberIds) {
+              // 仅排除并发变更的新增候选；已有 folded 成员将在下一轮重读其最新状态/内容后参与重新综合，不从摘要中静默剔除。
+              if (!currentFoldedSet.has(changedId)) {
+                excludedAddedIds.add(changedId);
+              }
+            }
             continue;
           }
           break;
@@ -1070,6 +1090,8 @@ export async function consolidateMemories(
         }
       }
 
+      recordCommittedConflicts(synth.topic, synth.detectedConflictIds);
+      touchedExistingFuzzyIds.add(fuzzyId);
       usedModes.add(synth.synthesisMode);
       for (const id of acceptedAdded) {
         foldedMemberParentCounts.set(id, (foldedMemberParentCounts.get(id) ?? 0) + 1);
@@ -1098,7 +1120,7 @@ export async function consolidateMemories(
     for (let attempt = 0; attempt < 2; attempt++) {
       const memberRecords = uniqueMemberIds
         .filter(id => !excludedIds.has(id))
-        .map(id => (dryRun ? candidateById.get(id) : memory.get(id, { trackUsage: false })))
+        .map(id => (dryRun ? candidateById.get(id) : memory.getExact(id)))
         .filter((item): item is MemoryRecord => Boolean(item && (dryRun || isFreshFoldMemberUsable(item))));
       if (memberRecords.length < minClusterSize) break;
       const synth = await synthesizeCluster(memberRecords);
@@ -1124,6 +1146,7 @@ export async function consolidateMemories(
             exactValues: synth.exactValues,
             sourceMessageIds: [...new Set(synth.acceptedMembers.flatMap(m => m.sourceMessageIds))].slice(0, 100),
           },
+          expectNewFuzzy: true,
           expectedMembers: synth.acceptedMembers.map(toMemberSnapshot),
           linkMemberIds: acceptedIds,
           foldMembers: true,
@@ -1157,6 +1180,7 @@ export async function consolidateMemories(
         }
       }
 
+      recordCommittedConflicts(synth.topic, synth.detectedConflictIds);
       usedModes.add(synth.synthesisMode);
       for (const id of acceptedIds) {
         foldedMemberParentCounts.set(id, (foldedMemberParentCounts.get(id) ?? 0) + 1);
@@ -1183,13 +1207,18 @@ export async function consolidateMemories(
     for (const fuzzy of activeFuzzies) {
       if (touchedExistingFuzzyIds.has(fuzzy.id)) continue;
       if (fuzzy.synthesisMode === 'llm') continue;
-      const latestFuzzy = dryRun ? fuzzy : memory.get(fuzzy.id, { trackUsage: false });
+      const snapshot = dryRun ? undefined : memory.getFuzzyCommitSnapshot(fuzzy.id);
+      const latestFuzzy = dryRun ? fuzzy : snapshot?.record;
       if (!latestFuzzy || latestFuzzy.status !== 'active' || latestFuzzy.recordKind !== 'fuzzy' || latestFuzzy.synthesisMode === 'llm') {
         continue;
       }
-      const members = memory.getFuzzyMembers(latestFuzzy.id, { state: 'folded', includeRecords: true })
-        .map(item => item.member)
-        .filter((item): item is MemoryRecord => Boolean(item && item.status === 'active' && item.recordKind === 'atomic'));
+      const members = dryRun
+        ? memory.getFuzzyMembers(latestFuzzy.id, { state: 'folded', includeRecords: true })
+            .map(item => item.member)
+            .filter((item): item is MemoryRecord => Boolean(item && item.status === 'active' && item.recordKind === 'atomic'))
+        : snapshot!.foldedMemberIds
+            .map(id => memory.getExact(id))
+            .filter((item): item is MemoryRecord => Boolean(item && item.status === 'active' && item.recordKind === 'atomic'));
       if (members.length < minClusterSize) continue;
       const synth = await synthesizeCluster(members, latestFuzzy.topic);
       if (synth.synthesisMode !== 'llm' || synth.acceptedMembers.length < minClusterSize) continue;
@@ -1211,7 +1240,10 @@ export async function consolidateMemories(
             exactValues: synth.exactValues,
             sourceMessageIds: latestFuzzy.sourceMessageIds,
           },
-          expectedFuzzy: { id: latestFuzzy.id, version: latestFuzzy.version },
+          expectedFuzzy: {
+            ...snapshot!.expectedFuzzy,
+            foldedMemberIds: members.map(m => m.id),
+          },
           expectedMembers: synth.acceptedMembers.map(toMemberSnapshot),
           cluster: {
             id: slugify(synth.topic) || latestFuzzy.id,
@@ -1222,6 +1254,7 @@ export async function consolidateMemories(
         });
         if (!commit.committed) continue;
       }
+      recordCommittedConflicts(synth.topic, synth.detectedConflictIds);
       usedModes.add('llm');
       actions.push({
         action: 'upgrade_llm',

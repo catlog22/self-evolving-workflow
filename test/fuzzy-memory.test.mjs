@@ -520,6 +520,9 @@ test('consolidateMemories excludes concurrently modified members during LLM synt
   const createdAction = report.actions.find(a => a.action === 'create');
   assert.ok(createdAction);
   assert.equal(createdAction.memberIds.includes('upd-race-4'), false);
+  const createdFuzzy = memory.get(createdAction.fuzzyId, { trackUsage: false });
+  assert.ok(createdFuzzy);
+  assert.match(createdFuzzy.content, /Proxy retry policy synthesis pass 2\./);
 
   const updatedMember = memory.get('upd-race-4', { trackUsage: false });
   assert.ok(updatedMember);
@@ -528,4 +531,246 @@ test('consolidateMemories excludes concurrently modified members during LLM synt
   assert.equal(memory.get('upd-race-1', { trackUsage: false })?.tier, 'deep');
   assert.equal(memory.get('upd-race-2', { trackUsage: false })?.tier, 'deep');
   assert.equal(memory.get('upd-race-3', { trackUsage: false })?.tier, 'deep');
+});
+
+test('consolidateMemories refreshes folded membership on concurrent absorption and keeps all folded members in summary', async t => {
+  let memory;
+  const dir = await makeTempDir(t, 'evolve-fuzzy-race-absorb-', () => memory?.close());
+  memory = new MemoryStore(join(dir, 'memory.db'));
+
+  for (let i = 1; i <= 3; i++) {
+    await memory.create({
+      id: `abs-seed-${i}`,
+      content: `Worker queue backoff policy ${i} for retry scheduler latency`,
+      topic: 'queue-backoff',
+      tags: ['queue', 'backoff', 'retry'],
+    });
+  }
+  const seed = await consolidateMemories(memory, { mode: 'extractive', minClusterSize: 3, forceFold: true });
+  const fuzzyId = seed.actions[0].fuzzyId;
+
+  await memory.create({
+    id: 'abs-new-a',
+    content: 'Worker queue backoff policy A for retry scheduler latency',
+    topic: 'queue-backoff',
+    tags: ['queue', 'backoff', 'retry'],
+  });
+
+  let calls = 0;
+  const prompts = [];
+  const racingLlm = {
+    async chat({ prompt }) {
+      calls++;
+      prompts.push(prompt);
+      if (calls === 1) {
+        // 模拟另一并发 run 在本轮综合期间向同一 fuzzy 记录折入了新成员 abs-concurrent-d
+        await memory.create({
+          id: 'abs-concurrent-d',
+          content: 'CONCURRENT MEMBER D: Worker queue backoff cap at 60s',
+          topic: 'queue-backoff',
+          tags: ['queue', 'backoff', 'retry'],
+        });
+        memory.linkFuzzyMembers(fuzzyId, ['abs-concurrent-d'], { foldMembers: true });
+      }
+      return JSON.stringify({
+        topic: 'queue-backoff',
+        tags: ['queue', 'backoff', 'retry'],
+        summary: calls === 1 ? 'Stale summary missing D.' : 'Refreshed summary including D and A.',
+        conflict_ids: [],
+      });
+    },
+  };
+
+  const report = await consolidateMemories(memory, {
+    mode: 'llm',
+    minClusterSize: 3,
+    forceFold: true,
+    llm: racingLlm,
+  });
+
+  assert.equal(calls, 2, 'Should reject stale membership and re-synthesize with refreshed folded members');
+  assert.match(prompts[1], /abs-concurrent-d/, 'Retry synthesis prompt must include concurrently folded member D');
+  assert.equal(report.summary.fuzzy_updated, 1);
+  const absorbAction = report.actions.find(a => a.action === 'absorb');
+  assert.ok(absorbAction);
+  assert.ok(absorbAction.memberIds.includes('abs-concurrent-d'));
+  assert.ok(absorbAction.memberIds.includes('abs-new-a'));
+  const saved = memory.getExact(fuzzyId);
+  assert.match(saved?.content ?? '', /Refreshed summary including D and A\./);
+});
+
+test('consolidateMemories rejects commit on fuzzy classification edits or same-ID replacement, and discards uncommitted conflicts', async t => {
+  let memory;
+  const dir = await makeTempDir(t, 'evolve-fuzzy-race-guards-', () => memory?.close());
+  memory = new MemoryStore(join(dir, 'memory.db'));
+
+  for (let i = 1; i <= 3; i++) {
+    await memory.create({
+      id: `cls-seed-${i}`,
+      content: `TLS cert rotation procedure ${i} for edge ingress proxy`,
+      topic: 'tls-rotation',
+      tags: ['tls', 'cert'],
+    });
+  }
+  const seed = await consolidateMemories(memory, { mode: 'extractive', minClusterSize: 3, forceFold: true });
+  const fuzzyId = seed.actions[0].fuzzyId;
+
+  await memory.create({
+    id: 'cls-new-4',
+    content: 'TLS cert rotation procedure 4 for edge ingress proxy',
+    topic: 'tls-rotation',
+    tags: ['tls', 'cert'],
+  });
+
+  // 1) LLM 等待期间编辑 fuzzy 分类并模拟 LLM 报出冲突：提交应被拒绝，分类编辑保留，且被丢弃综合的冲突不入 telemetry/report
+  const clsRaceLlm = {
+    async chat() {
+      memory.updateClassification(fuzzyId, { topic: 'tls-custom-topic', tags: ['tls', 'manual'] });
+      return JSON.stringify({
+        topic: 'tls-rotation',
+        tags: ['tls', 'cert'],
+        summary: 'Should not overwrite manual classification.',
+        conflict_ids: ['cls-seed-1', 'cls-seed-2'],
+      });
+    },
+  };
+  const clsReport = await consolidateMemories(memory, {
+    mode: 'llm',
+    minClusterSize: 2,
+    forceFold: true,
+    llm: clsRaceLlm,
+    telemetryRoot: dir,
+    scope: 'project',
+  });
+  assert.equal(clsReport.summary.fuzzy_updated, 0);
+  assert.equal(clsReport.llm_conflicts_detected.length, 0, 'Discarded synthesis conflicts must not leak to report');
+  assert.equal(listConflicts(dir, { status: 'open' }).length, 0, 'Discarded synthesis conflicts must not leak to telemetry');
+  const afterCls = memory.getExact(fuzzyId);
+  assert.equal(afterCls?.topic, 'tls-custom-topic');
+  assert.deepEqual(afterCls?.tags, ['tls', 'manual']);
+
+  // 2) 同 ID 删除并重建（version 重置为 1）：creation_token 变化必须拦截旧提交，绝不覆盖替换记录
+  const replaceRaceLlm = {
+    async chat() {
+      assert.equal(memory.delete(fuzzyId), true);
+      await memory.create({
+        id: fuzzyId,
+        content: 'Brand-new replacement fuzzy record with same ID',
+        type: 'fuzzy_summary',
+        tier: 'fuzzy',
+        recordKind: 'fuzzy',
+        topic: 'tls-custom-topic',
+        tags: ['tls', 'manual'],
+      });
+      return JSON.stringify({
+        topic: 'tls-custom-topic',
+        tags: ['tls', 'manual'],
+        summary: 'Stale summary from before delete+reinsert.',
+        conflict_ids: [],
+      });
+    },
+  };
+  const replaceReport = await consolidateMemories(memory, {
+    mode: 'llm',
+    minClusterSize: 3,
+    forceFold: true,
+    llm: replaceRaceLlm,
+  });
+  assert.equal(replaceReport.summary.fuzzy_updated, 0);
+  const replacement = memory.getExact(fuzzyId);
+  assert.equal(replacement?.version, 1);
+  assert.equal(replacement?.content, 'Brand-new replacement fuzzy record with same ID');
+});
+
+test('consolidateMemories honors read-promotion cooldown before multi-parent reuse and avoids prefix-match misreads', async t => {
+  let memory;
+  const dir = await makeTempDir(t, 'evolve-fuzzy-cooldown-exact-', () => memory?.close());
+  memory = new MemoryStore(join(dir, 'memory.db'));
+
+  // 1) 建立两个独立既有模糊记忆：pg-vacuum 与 redis-snap
+  const pgSeeds = [
+    'Postgres vacuum autovacuum freeze threshold prevents transaction wraparound outages on primary tables',
+    'Postgres vacuum autovacuum cost limit should stay balanced with WAL write throughput on busy replicas',
+    'Postgres vacuum autovacuum analyze scale factor helps planner statistics track append heavy partitions',
+  ];
+  const rdSeeds = [
+    'Redis snapshot bgsave fork copyonwrite spikes memory usage when write rates peak during backups',
+    'Redis snapshot bgsave disk flush latency increases when transparent huge pages remain enabled on Linux',
+    'Redis snapshot bgsave schedule should stagger across cluster shards to avoid simultaneous IO stalls',
+  ];
+  for (let i = 0; i < pgSeeds.length; i++) {
+    await memory.create({
+      id: `pg-seed-${i + 1}`,
+      content: pgSeeds[i],
+      topic: 'pg-vacuum',
+      tags: ['postgres', 'vacuum', 'freeze'],
+    });
+  }
+  for (let i = 0; i < rdSeeds.length; i++) {
+    await memory.create({
+      id: `rd-seed-${i + 1}`,
+      content: rdSeeds[i],
+      topic: 'redis-snap',
+      tags: ['redis', 'snapshot', 'bgsave'],
+    });
+  }
+  const seed = await consolidateMemories(memory, { mode: 'extractive', minClusterSize: 3, forceFold: true });
+  assert.equal(seed.summary.fuzzy_created, 2);
+
+  // 2) 添加跨 pg-vacuum 与 redis-snap 的共享成员 shared-cd，规划阶段将被分配到两个父模糊记忆
+  await memory.create({
+    id: 'shared-cd',
+    content: 'Postgres vacuum autovacuum freeze wraparound overlaps with Redis snapshot bgsave fork copyonwrite spikes',
+    topic: 'pg-vacuum',
+    tags: ['postgres', 'vacuum', 'freeze', 'redis', 'snapshot', 'bgsave'],
+  });
+
+  const futureMs = Date.now() + 90 * DAY_MS;
+  let promotedMidRun = false;
+  let absorbCallsWithShared = 0;
+  const origCommit = memory.commitFuzzyConsolidation.bind(memory);
+  memory.commitFuzzyConsolidation = async (input) => {
+    const res = await origCommit(input);
+    // 在第一个父模糊记忆提交将 shared-cd 折入 deep 后、第二个父模糊记忆读取刷新前，触发带追踪读取 promote + 冷却期
+    if (res.committed && !promotedMidRun && memory.getExact('shared-cd')?.tier === 'deep') {
+      const promoted = memory.get('shared-cd', { trackUsage: true, nowMs: futureMs });
+      assert.equal(promoted?.tier, 'warm');
+      assert.ok(promoted?.cooldownUntil);
+      promotedMidRun = true;
+    }
+    return res;
+  };
+
+  const llm = {
+    async chat({ prompt }) {
+      if (/shared-cd/.test(prompt)) absorbCallsWithShared++;
+      const topic = /Redis snapshot/i.test(prompt) ? 'redis-snap' : 'pg-vacuum';
+      return JSON.stringify({
+        topic,
+        tags: [topic],
+        summary: `Consolidated ${topic} summary.`,
+        conflict_ids: [],
+      });
+    },
+  };
+
+  await consolidateMemories(memory, {
+    mode: 'llm',
+    minClusterSize: 3,
+    maxFuzzyParents: 2,
+    upgradeExtractiveWithLlm: false,
+    llm,
+    nowMs: futureMs,
+  });
+
+  assert.equal(promotedMidRun, true, 'Expected shared-cd to be folded by first parent and promoted before second parent');
+  assert.equal(absorbCallsWithShared, 1, 'Second parent must skip member with active read-promotion cooldown');
+  const shared = memory.getExact('shared-cd');
+  assert.ok(shared);
+  assert.equal(shared.tier, 'warm', 'Promoted member with active cooldown must stay warm and not be re-folded');
+
+  // 精确 ID 读取不会误命中同前缀记录
+  await memory.create({ id: 'deadbeef0001', content: 'Longer hex ID record' });
+  assert.equal(memory.getExact('deadbeef'), undefined);
+  assert.equal(memory.getExact('deadbeef0001')?.id, 'deadbeef0001');
 });

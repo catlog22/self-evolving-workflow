@@ -453,7 +453,7 @@ test('panel HTTP API supports v0.11 memory tiers, topics, fuzzy drill-down, and 
     assert.equal(added.status, 200, added.raw);
   }
 
-  // Invalid tier/mode rejected with 400
+  // Invalid tier/mode/scope/numeric options rejected with 400
   const badTier = await apiJson(url, token, '/api/v1/kb/list?tier=invalid');
   assert.equal(badTier.status, 400);
   const badMode = await apiJson(url, token, '/api/v1/kb/consolidate', {
@@ -461,6 +461,26 @@ test('panel HTTP API supports v0.11 memory tiers, topics, fuzzy drill-down, and 
     body: JSON.stringify({ mode: 'bogus' }),
   });
   assert.equal(badMode.status, 400);
+  const badModeType = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ mode: 123 }),
+  });
+  assert.equal(badModeType.status, 400);
+  const badScope = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ scope: 'local' }),
+  });
+  assert.equal(badScope.status, 400);
+  const badMinCluster = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ minClusterSize: '3' }),
+  });
+  assert.equal(badMinCluster.status, 400);
+  const badDryRun = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ dryRun: 'true' }),
+  });
+  assert.equal(badDryRun.status, 400);
 
   // Dry-run consolidate previews without folding
   const dryRun = await apiJson(url, token, '/api/v1/kb/consolidate', {

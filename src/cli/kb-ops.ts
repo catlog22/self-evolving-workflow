@@ -602,12 +602,12 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     return true;
   }
   if (action === 'closeouts') {
-    const rawState = typeof values.state === 'string'
-      ? values.state
-      : typeof values.status === 'string'
-        ? values.status
-        : undefined;
-    const stateFilter = normalizeCloseoutStateFilter(rawState);
+    const stateOpt = normalizeCloseoutStateFilter(typeof values.state === 'string' ? values.state : undefined);
+    const statusOpt = normalizeCloseoutStateFilter(typeof values.status === 'string' ? values.status : undefined);
+    if (stateOpt && statusOpt && stateOpt !== statusOpt) {
+      throw new InputError(`Conflicting closeout state filters: --state=${stateOpt} vs --status=${statusOpt}`);
+    }
+    const stateFilter = stateOpt ?? statusOpt;
     if (args[0] && values.verbose) {
       print(readNativeCloseoutJobs(root, args[0]).filter(job => matchesCloseoutStateFilter(job, stateFilter)));
       return true;
