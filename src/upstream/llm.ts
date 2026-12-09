@@ -152,6 +152,18 @@ export function stripThinkingBlocks(raw: string): string {
   return closed.replace(/<(?:think|thought)>[\s\S]*$/i, '').trim();
 }
 
+interface WorkBudget {
+  remainingChars: number;
+  remainingCandidates: number;
+}
+
+function createWorkBudget(textLength: number): WorkBudget {
+  return {
+    remainingChars: Math.max(64_000, textLength * 4),
+    remainingCandidates: 16,
+  };
+}
+
 function skipWhitespace(text: string, index: number): number {
   while (index < text.length && /\s/.test(text[index]!)) index++;
   return index;
@@ -176,12 +188,15 @@ function looksLikeValueStart(text: string, index: number): boolean {
   return /^(?:true|false|null)(?=$|[\s,\]}])/.test(rest);
 }
 
-function looksLikeJsonKeyAfterComma(text: string, quoteIndex: number): boolean {
-  if (text[quoteIndex] !== '"') return false;
+/** 若逗号后紧跟形如 `"key" :` 的 JSON 对象键，则返回键名；否则返回 undefined。 */
+function readJsonKeyAfterComma(text: string, quoteIndex: number): string | undefined {
+  if (text[quoteIndex] !== '"') return undefined;
   let escaped = false;
+  let rawKey = '';
   for (let i = quoteIndex + 1; i < text.length; i++) {
     const ch = text[i]!;
     if (escaped) {
+      rawKey += '\\' + ch;
       escaped = false;
       continue;
     }
@@ -189,13 +204,19 @@ function looksLikeJsonKeyAfterComma(text: string, quoteIndex: number): boolean {
       escaped = true;
       continue;
     }
-    if (ch === '\n' || ch === '\r') return false;
+    if (ch === '\n' || ch === '\r') return undefined;
     if (ch === '"') {
       const nextIdx = skipWhitespace(text, i + 1);
-      return text[nextIdx] === ':';
+      if (text[nextIdx] !== ':') return undefined;
+      try {
+        return JSON.parse(`"${rawKey}"`) as string;
+      } catch {
+        return rawKey;
+      }
     }
+    rawKey += ch;
   }
-  return false;
+  return undefined;
 }
 
 function isValidJsonEscape(text: string, slashIndex: number): boolean {
@@ -208,20 +229,112 @@ function isValidJsonEscape(text: string, slashIndex: number): boolean {
   return false;
 }
 
-function repairJsonInternal(text: string, start: number, stopAtRootClose: boolean): string {
-  const stack: Array<'{' | '['> = [];
+/** 扫描合法 JSON 文本中是否存在同对象重复键（用于拦截引号修复导致的静默键覆盖）。 */
+function hasDuplicateJsonKey(jsonText: string): boolean {
+  interface KeyFrame {
+    kind: '{' | '[';
+    expectingKey: boolean;
+    seenKeys?: Set<string>;
+  }
+  const stack: KeyFrame[] = [];
+  let i = 0;
+  while (i < jsonText.length) {
+    const ch = jsonText[i]!;
+    if (ch === '"') {
+      const start = i;
+      i++;
+      let escaped = false;
+      while (i < jsonText.length) {
+        const c = jsonText[i]!;
+        if (escaped) escaped = false;
+        else if (c === '\\') escaped = true;
+        else if (c === '"') break;
+        i++;
+      }
+      const token = jsonText.slice(start, i + 1);
+      i++;
+      const top = stack[stack.length - 1];
+      if (top?.kind === '{' && top.expectingKey) {
+        let key: string;
+        try {
+          key = JSON.parse(token) as string;
+        } catch {
+          return true;
+        }
+        if (top.seenKeys!.has(key)) return true;
+        top.seenKeys!.add(key);
+        top.expectingKey = false;
+      }
+      continue;
+    }
+    if (ch === '{') {
+      stack.push({ kind: '{', expectingKey: true, seenKeys: new Set() });
+    } else if (ch === '[') {
+      stack.push({ kind: '[', expectingKey: false });
+    } else if (ch === '}' || ch === ']') {
+      stack.pop();
+    } else if (ch === ',') {
+      const top = stack[stack.length - 1];
+      if (top?.kind === '{') top.expectingKey = true;
+    } else if (ch === ':') {
+      const top = stack[stack.length - 1];
+      if (top?.kind === '{') top.expectingKey = false;
+    }
+    i++;
+  }
+  return false;
+}
+
+interface RepairFrame {
+  kind: '{' | '[';
+  expectingKey: boolean;
+  hasItem: boolean;
+  afterComma: boolean;
+  seenKeys?: Set<string>;
+}
+
+interface RepairScanResult {
+  text: string;
+  endIndex: number;
+  closedRoot: boolean;
+  exhausted: boolean;
+}
+
+function repairJsonInternal(
+  text: string,
+  start: number,
+  stopAtRootClose: boolean,
+  budget?: WorkBudget,
+): RepairScanResult {
+  const stack: RepairFrame[] = [];
   let inString = false;
   let stringIsKey = false;
+  let keyBuf = '';
   let escaped = false;
-  let expectingKey = false;
   let startedRoot = false;
   let out = '';
 
+  const markParentHasItem = () => {
+    const top = stack[stack.length - 1];
+    if (!top) return;
+    if (top.kind === '[' || !top.expectingKey) {
+      top.hasItem = true;
+      top.afterComma = false;
+    }
+  };
+
   for (let i = start; i < text.length; i++) {
+    if (budget) {
+      if (budget.remainingChars <= 0) {
+        return { text: out, endIndex: Math.max(start, i - 1), closedRoot: false, exhausted: true };
+      }
+      budget.remainingChars--;
+    }
     const ch = text[i]!;
     if (inString) {
       if (escaped) {
         out += ch;
+        if (stringIsKey) keyBuf += '\\' + ch;
         escaped = false;
         continue;
       }
@@ -231,19 +344,25 @@ function repairJsonInternal(text: string, start: number, stopAtRootClose: boolea
           escaped = true;
         } else {
           out += '\\\\';
+          if (stringIsKey) keyBuf += '\\\\';
         }
         continue;
       }
       if (ch === '\n') {
         out += '\\n';
+        if (stringIsKey) keyBuf += '\\n';
         continue;
       }
       if (ch === '\r') {
-        if (text[i + 1] !== '\n') out += '\\r';
+        if (text[i + 1] !== '\n') {
+          out += '\\r';
+          if (stringIsKey) keyBuf += '\\r';
+        }
         continue;
       }
       if (ch === '\t') {
         out += '\\t';
+        if (stringIsKey) keyBuf += '\\t';
         continue;
       }
       if (ch === '"') {
@@ -255,15 +374,20 @@ function repairJsonInternal(text: string, start: number, stopAtRootClose: boolea
           isClosing = nextChar === ':';
         } else if (top === undefined) {
           isClosing = nextChar === undefined;
-        } else if (top === '{') {
+        } else if (top.kind === '{') {
           if (nextChar === '}') {
             isClosing = looksLikeClosingFollow(text, nextIdx + 1, stopAtRootClose && stack.length === 1);
           } else if (nextChar === ',') {
             const afterIdx = skipWhitespace(text, nextIdx + 1);
             const afterChar = text[afterIdx];
-            isClosing = afterChar === '}' || (afterChar === '"' && looksLikeJsonKeyAfterComma(text, afterIdx));
+            if (afterChar === '}') {
+              isClosing = true;
+            } else if (afterChar === '"') {
+              const nextKey = readJsonKeyAfterComma(text, afterIdx);
+              isClosing = nextKey !== undefined && !top.seenKeys?.has(nextKey);
+            }
           }
-        } else if (top === '[') {
+        } else if (top.kind === '[') {
           if (nextChar === ']') {
             isClosing = looksLikeClosingFollow(text, nextIdx + 1, stopAtRootClose && stack.length === 1);
           } else if (nextChar === ',') {
@@ -275,74 +399,101 @@ function repairJsonInternal(text: string, start: number, stopAtRootClose: boolea
         if (isClosing) {
           out += '"';
           inString = false;
-          if (stringIsKey) expectingKey = false;
+          if (stringIsKey && top?.kind === '{') {
+            let decodedKey = keyBuf;
+            try {
+              decodedKey = JSON.parse(`"${keyBuf}"`) as string;
+            } catch {
+              // keep raw keyBuf fallback
+            }
+            top.seenKeys?.add(decodedKey);
+            top.expectingKey = false;
+          } else {
+            markParentHasItem();
+          }
+          keyBuf = '';
         } else {
           out += '\\"';
+          if (stringIsKey) keyBuf += '\\"';
         }
         continue;
       }
       out += ch;
+      if (stringIsKey) keyBuf += ch;
       continue;
     }
 
     if (ch === '"') {
+      const top = stack[stack.length - 1];
       inString = true;
-      stringIsKey = stack[stack.length - 1] === '{' && expectingKey;
+      stringIsKey = top?.kind === '{' && top.expectingKey;
+      keyBuf = '';
       out += '"';
     } else if (ch === '{') {
-      stack.push('{');
+      markParentHasItem();
+      stack.push({ kind: '{', expectingKey: true, hasItem: false, afterComma: false, seenKeys: new Set() });
       startedRoot = true;
-      expectingKey = true;
       out += '{';
     } else if (ch === '[') {
-      stack.push('[');
+      markParentHasItem();
+      stack.push({ kind: '[', expectingKey: false, hasItem: false, afterComma: false });
       startedRoot = true;
-      expectingKey = false;
       out += '[';
     } else if (ch === '}' || ch === ']') {
       const expected = stack[stack.length - 1];
-      if ((ch === '}' && expected === '{') || (ch === ']' && expected === '[')) {
+      if ((ch === '}' && expected?.kind === '{') || (ch === ']' && expected?.kind === '[')) {
         stack.pop();
       }
-      expectingKey = false;
       out += ch;
       if (stopAtRootClose && startedRoot && stack.length === 0) {
-        return out;
+        return { text: out, endIndex: i, closedRoot: true, exhausted: false };
       }
     } else if (ch === ':') {
-      if (stack[stack.length - 1] === '{') expectingKey = false;
+      const top = stack[stack.length - 1];
+      if (top?.kind === '{') top.expectingKey = false;
       out += ':';
     } else if (ch === ',') {
+      const top = stack[stack.length - 1];
       const nextIdx = skipWhitespace(text, i + 1);
       const nextChar = text[nextIdx];
-      if (nextChar === '}' || nextChar === ']') {
-        // 丢弃尾逗号
+      if ((nextChar === '}' || nextChar === ']') && top && top.hasItem && !top.afterComma) {
+        // 仅在已有完整元素或成员之后丢弃尾逗号，避免把 [,] 误修成 []。
         continue;
       }
-      if (stack[stack.length - 1] === '{') expectingKey = true;
+      if (top) {
+        top.afterComma = true;
+        if (top.kind === '{') top.expectingKey = true;
+      }
       out += ',';
     } else {
+      if (!/\s/.test(ch)) {
+        markParentHasItem();
+      }
       out += ch;
     }
   }
-  return out;
+  return { text: out, endIndex: Math.max(start, text.length - 1), closedRoot: false, exhausted: false };
 }
 
 /**
  * 对模型输出中常见的轻量 JSON 语法缺陷做上下文感知容错修复：
  * - 字符串值或键内部的未转义英文双引号（如中文句子中的 "术语"）自动转义为 \"
  * - 字符串内部的裸换行/制表符以及非法单反斜杠（如 Windows 路径）自动转义
- * - 对象/数组末尾多余尾逗号自动剔除
+ * - 对象/数组完整成员末尾多余尾逗号自动剔除（保留 [,] 等无效结构触发重试）
  */
 export function repairJsonText(text: string): string {
-  return repairJsonInternal(text, 0, false);
+  return repairJsonInternal(text, 0, false).text;
 }
 
-function findBalancedJsonEnd(text: string, start: number): number {
+function findBalancedJsonEnd(text: string, start: number, budget?: WorkBudget): number {
   const stack: string[] = [];
   let inString = false;
   let escaped = false;
   for (let i = start; i < text.length; i++) {
+    if (budget) {
+      if (budget.remainingChars <= 0) return -1;
+      budget.remainingChars--;
+    }
     const ch = text[i];
     if (inString) {
       if (escaped) escaped = false;
@@ -367,12 +518,31 @@ interface JsonParseAttempt {
   error?: string;
 }
 
+/** 脱敏 JSON 语法错误信息：只保留经校验的数字位置，不透传 Node JSON.parse 中可能夹带的模型原文。 */
+function sanitizeJsonSyntaxError(error: unknown): string {
+  const message = error instanceof Error ? error.message : String(error);
+  const lineCol = message.match(/\bline\s+(\d+)\s+column\s+(\d+)\b/i);
+  if (lineCol) return `invalid JSON syntax at line ${lineCol[1]} column ${lineCol[2]}`;
+  const pos = message.match(/\bposition\s+(\d+)\b/i);
+  if (pos) return `invalid JSON syntax at position ${pos[1]}`;
+  return 'invalid JSON syntax';
+}
+
 function tryParseJsonDetailed(text: string): JsonParseAttempt {
   try {
     return { ok: true, value: JSON.parse(text) };
   } catch (error) {
-    return { ok: false, error: error instanceof Error ? error.message : String(error) };
+    return { ok: false, error: sanitizeJsonSyntaxError(error) };
   }
+}
+
+function tryParseRepairedSafe(repairedText: string): JsonParseAttempt {
+  const attempt = tryParseJsonDetailed(repairedText);
+  if (!attempt.ok) return attempt;
+  if (hasDuplicateJsonKey(repairedText)) {
+    return { ok: false, error: 'invalid JSON syntax (duplicate key after repair)' };
+  }
+  return attempt;
 }
 
 function looksLikeJsonContainerStart(text: string, index: number): boolean {
@@ -382,35 +552,6 @@ function looksLikeJsonContainerStart(text: string, index: number): boolean {
   if (ch === '[') return next === '{' || next === ']' || next === '[';
   if (ch === '{') return next === '"' || next === '}';
   return false;
-}
-
-interface RepairCandidate {
-  raw: string;
-  repaired: string;
-}
-
-function collectRepairCandidates(text: string): RepairCandidate[] {
-  const candidates: RepairCandidate[] = [];
-  const seen = new Set<string>();
-  const push = (raw: string, repaired: string) => {
-    const trimmedRepaired = repaired.trim();
-    if (!trimmedRepaired || seen.has(trimmedRepaired)) return;
-    seen.add(trimmedRepaired);
-    candidates.push({ raw: raw.trim(), repaired: trimmedRepaired });
-  };
-
-  push(text, repairJsonText(text));
-  for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
-    const block = (match[1] ?? '').trim();
-    if (block) push(block, repairJsonText(block));
-  }
-
-  for (let i = 0; i < text.length; i++) {
-    const ch = text[i];
-    if ((ch !== '[' && ch !== '{') || !looksLikeJsonContainerStart(text, i)) continue;
-    push(text.slice(i), repairJsonInternal(text, i, true));
-  }
-  return candidates;
 }
 
 function unwrapObjectArray(value: unknown, wrapperKeys: readonly string[]): unknown[] | undefined {
@@ -445,9 +586,9 @@ export interface JsonObjectExtractionResult {
 
 /**
  * 从模型响应文本中稳健提取 JSON 对象数组，并区分「非数组」与「JSON 语法错误」：
- * 1. 先执行严格 JSON 解析（整体、Markdown 代码块、括号平衡扫描）；
- * 2. 若严格解析失败，再对候选 JSON 片段做未转义引号/裸换行/尾逗号容错修复；
- * 3. 若仍失败，返回明确的 errorKind（empty / syntax / not_array）与 syntaxError 供纠偏重试。
+ * 1. 先执行严格 JSON 解析（整体、Markdown 代码块、顶层括号平衡扫描）；
+ * 2. 若严格解析失败，对同边界候选片段按预算做未转义引号/裸换行/尾逗号容错修复，并拒绝引入重复键的修复；
+ * 3. 若仍失败，返回明确的 errorKind（empty / syntax / not_array）与脱敏后的 syntaxError 供纠偏重试。
  */
 export function extractJsonArrayDetailed(
   raw: string,
@@ -456,76 +597,120 @@ export function extractJsonArrayDetailed(
   const text = stripThinkingBlocks(raw);
   if (!text) return { errorKind: 'empty' };
 
-  let firstSyntaxError: string | undefined;
-  const recordSyntax = (candidate: string, attempt: JsonParseAttempt) => {
-    if (attempt.ok || !attempt.error || firstSyntaxError) return;
+  const budget = createWorkBudget(text.length);
+  let directSyntaxError: string | undefined;
+  let containerSyntaxError: string | undefined;
+  let sawValidJsonContainer = false;
+  const recordContainerSyntax = (candidate: string, attempt: JsonParseAttempt) => {
+    if (attempt.ok || !attempt.error || containerSyntaxError) return;
     const trimmed = candidate.trim();
     if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
-      firstSyntaxError = attempt.error;
+      containerSyntaxError = attempt.error;
     }
   };
 
+  // 1. 整体解析（先严格，若像 JSON 根容器且失败则直接容错修复）
   const directAttempt = tryParseJsonDetailed(text);
-  const direct = directAttempt.ok ? unwrapObjectArray(directAttempt.value, wrapperKeys) : undefined;
-  if (direct) return { items: direct, repaired: false };
-  recordSyntax(text, directAttempt);
+  if (directAttempt.ok) {
+    const direct = unwrapObjectArray(directAttempt.value, wrapperKeys);
+    if (direct) return { items: direct, repaired: false };
+    sawValidJsonContainer = true;
+  } else if (text.startsWith('[') || text.startsWith('{')) {
+    directSyntaxError = directAttempt.error;
+  }
 
-  const fenced: unknown[][] = [];
   const fencedBlocks: string[] = [];
   for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
     const block = (match[1] ?? '').trim();
-    if (!block) continue;
-    fencedBlocks.push(block);
-    const attempt = tryParseJsonDetailed(block);
-    const parsed = attempt.ok ? unwrapObjectArray(attempt.value, wrapperKeys) : undefined;
-    if (parsed) fenced.push(parsed);
-    else recordSyntax(block, attempt);
+    if (block) fencedBlocks.push(block);
   }
-  if (fenced.length) return { items: pickPreferredArray(fenced), repaired: false };
 
-  const scanned: unknown[][] = [];
+  if (!directAttempt.ok && (text.startsWith('[') || text.startsWith('{')) && !fencedBlocks.length) {
+    const repaired = repairJsonInternal(text, 0, false, budget);
+    const repairedAttempt = tryParseRepairedSafe(repaired.text);
+    const repairedDirect = repairedAttempt.ok ? unwrapObjectArray(repairedAttempt.value, wrapperKeys) : undefined;
+    if (repairedDirect) return { items: repairedDirect, repaired: true };
+  }
+
+  // 2. Markdown 代码块（先严格，再同块容错修复）
+  if (fencedBlocks.length) {
+    const strictFenced: unknown[][] = [];
+    const repairedFenced: unknown[][] = [];
+    for (const block of fencedBlocks) {
+      const attempt = tryParseJsonDetailed(block);
+      if (attempt.ok) {
+        sawValidJsonContainer = true;
+        const parsed = unwrapObjectArray(attempt.value, wrapperKeys);
+        if (parsed) strictFenced.push(parsed);
+        continue;
+      }
+      recordContainerSyntax(block, attempt);
+      if ((block.startsWith('[') || block.startsWith('{')) && budget.remainingCandidates > 0 && budget.remainingChars > 0) {
+        budget.remainingCandidates--;
+        const repaired = repairJsonInternal(block, 0, false, budget);
+        const repairedAttempt = tryParseRepairedSafe(repaired.text);
+        const parsed = repairedAttempt.ok ? unwrapObjectArray(repairedAttempt.value, wrapperKeys) : undefined;
+        if (parsed) repairedFenced.push(parsed);
+      }
+    }
+    if (strictFenced.length) return { items: pickPreferredArray(strictFenced), repaired: false };
+    if (repairedFenced.length) return { items: pickPreferredArray(repairedFenced), repaired: true };
+  }
+
+  // 3. 带前后说明文字的顶层容器流式扫描（严格优先，有界切片失败则先就地修复，绝不钻进损坏根容器内部）
+  const strictScanned: unknown[][] = [];
+  const repairedScanned: unknown[][] = [];
   for (let i = 0; i < text.length; i++) {
+    if (budget.remainingCandidates <= 0 || budget.remainingChars <= 0) break;
     const ch = text[i];
-    if (ch !== '[' && ch !== '{') continue;
-    const end = findBalancedJsonEnd(text, i);
-    if (end === -1) continue;
-    const slice = text.slice(i, end + 1);
-    const attempt = tryParseJsonDetailed(slice);
-    const parsed = attempt.ok ? unwrapObjectArray(attempt.value, wrapperKeys) : undefined;
-    if (parsed) {
-      scanned.push(parsed);
+    if ((ch !== '[' && ch !== '{') || !looksLikeJsonContainerStart(text, i)) continue;
+    budget.remainingCandidates--;
+
+    const end = findBalancedJsonEnd(text, i, budget);
+    if (end !== -1) {
+      const slice = text.slice(i, end + 1);
+      const attempt = tryParseJsonDetailed(slice);
+      if (attempt.ok) {
+        sawValidJsonContainer = true;
+        const parsed = unwrapObjectArray(attempt.value, wrapperKeys);
+        if (parsed) strictScanned.push(parsed);
+        i = end;
+        continue;
+      }
+      recordContainerSyntax(slice, attempt);
+      const repaired = repairJsonInternal(slice, 0, false, budget);
+      const repairedAttempt = tryParseRepairedSafe(repaired.text);
+      const parsed = repairedAttempt.ok ? unwrapObjectArray(repairedAttempt.value, wrapperKeys) : undefined;
+      if (parsed) repairedScanned.push(parsed);
       i = end;
-    } else if (looksLikeJsonContainerStart(text, i)) {
-      recordSyntax(slice, attempt);
+      continue;
     }
-  }
-  if (scanned.length) return { items: pickPreferredArray(scanned), repaired: false };
 
-  // 严格解析失败后尝试容错修复（例如中文记忆内容中未转义的英文双引号）。
-  const repairedCandidates: unknown[][] = [];
-  const repairQueue: RepairCandidate[] = [
-    ...fencedBlocks.map(block => ({ raw: block, repaired: repairJsonText(block).trim() })),
-    ...collectRepairCandidates(text),
-  ];
-  const tried = new Set<string>();
-  for (const candidate of repairQueue) {
-    if (tried.has(candidate.repaired)) continue;
-    tried.add(candidate.repaired);
-    if (!candidate.repaired.startsWith('[') && !candidate.repaired.startsWith('{')) continue;
-    if (!firstSyntaxError) {
-      recordSyntax(candidate.raw, tryParseJsonDetailed(candidate.raw));
+    const scan = repairJsonInternal(text, i, true, budget);
+    const rawSlice = text.slice(i, scan.endIndex + 1);
+    const rawAttempt = tryParseJsonDetailed(rawSlice);
+    if (rawAttempt.ok) {
+      sawValidJsonContainer = true;
+      const parsed = unwrapObjectArray(rawAttempt.value, wrapperKeys);
+      if (parsed) strictScanned.push(parsed);
+    } else {
+      recordContainerSyntax(rawSlice, rawAttempt);
+      if (scan.closedRoot) {
+        const repairedAttempt = tryParseRepairedSafe(scan.text);
+        const parsed = repairedAttempt.ok ? unwrapObjectArray(repairedAttempt.value, wrapperKeys) : undefined;
+        if (parsed) repairedScanned.push(parsed);
+      }
     }
-    const repairedAttempt = tryParseJsonDetailed(candidate.repaired);
-    if (!repairedAttempt.ok) continue;
-    const parsed = unwrapObjectArray(repairedAttempt.value, wrapperKeys);
-    if (parsed) repairedCandidates.push(parsed);
-  }
-  if (repairedCandidates.length) {
-    return { items: pickPreferredArray(repairedCandidates), repaired: true };
+    if (!scan.closedRoot || scan.exhausted) break;
+    i = scan.endIndex;
   }
 
-  if (firstSyntaxError) {
-    return { errorKind: 'syntax', syntaxError: firstSyntaxError };
+  if (strictScanned.length) return { items: pickPreferredArray(strictScanned), repaired: false };
+  if (repairedScanned.length) return { items: pickPreferredArray(repairedScanned), repaired: true };
+
+  const syntaxError = containerSyntaxError ?? (!sawValidJsonContainer ? directSyntaxError : undefined);
+  if (syntaxError) {
+    return { errorKind: 'syntax', syntaxError };
   }
   return { errorKind: 'not_array' };
 }
@@ -544,61 +729,114 @@ function asPlainObject(value: unknown): Record<string, unknown> | undefined {
     : undefined;
 }
 
-/** 从模型响应文本中稳健提取 JSON 对象，支持未转义引号容错修复并区分语法错误。 */
+/** 从模型响应文本中稳健提取 JSON 对象，支持未转义引号容错修复并区分语法错误（不将嵌套子对象顶替损坏的根对象）。 */
 export function extractJsonObjectDetailed(raw: string): JsonObjectExtractionResult {
   const text = stripThinkingBlocks(raw);
   if (!text) return { errorKind: 'empty' };
 
-  let firstSyntaxError: string | undefined;
-  const recordSyntax = (candidate: string, attempt: JsonParseAttempt) => {
-    if (attempt.ok || !attempt.error || firstSyntaxError) return;
-    if (candidate.trim().startsWith('{')) firstSyntaxError = attempt.error;
+  const budget = createWorkBudget(text.length);
+  let directSyntaxError: string | undefined;
+  let containerSyntaxError: string | undefined;
+  let sawValidJsonContainer = false;
+  const recordContainerSyntax = (candidate: string, attempt: JsonParseAttempt) => {
+    if (attempt.ok || !attempt.error || containerSyntaxError) return;
+    if (candidate.trim().startsWith('{')) containerSyntaxError = attempt.error;
   };
 
+  // 1. 整体解析（裸根对象失败时先尝试修复该根对象，再交由顶层有界扫描处理带尾部文本的情形，绝不钻取嵌套子对象）
   const directAttempt = tryParseJsonDetailed(text);
-  const direct = directAttempt.ok ? asPlainObject(directAttempt.value) : undefined;
-  if (direct) return { object: direct, repaired: false };
-  recordSyntax(text, directAttempt);
+  if (directAttempt.ok) {
+    const direct = asPlainObject(directAttempt.value);
+    if (direct) return { object: direct, repaired: false };
+    sawValidJsonContainer = true;
+  } else if (text.startsWith('{')) {
+    directSyntaxError = directAttempt.error;
+  }
 
   const fencedBlocks: string[] = [];
   for (const match of text.matchAll(/```(?:json)?\s*([\s\S]*?)```/gi)) {
     const block = (match[1] ?? '').trim();
-    if (!block) continue;
-    fencedBlocks.push(block);
-    const attempt = tryParseJsonDetailed(block);
-    const parsed = attempt.ok ? asPlainObject(attempt.value) : undefined;
-    if (parsed) return { object: parsed, repaired: false };
-    recordSyntax(block, attempt);
+    if (block) fencedBlocks.push(block);
   }
 
+  if (!directAttempt.ok && text.startsWith('{') && !fencedBlocks.length) {
+    const repaired = repairJsonInternal(text, 0, false, budget);
+    const repairedAttempt = tryParseRepairedSafe(repaired.text);
+    const repairedDirect = repairedAttempt.ok ? asPlainObject(repairedAttempt.value) : undefined;
+    if (repairedDirect) return { object: repairedDirect, repaired: true };
+  }
+
+  // 2. Markdown 代码块（先严格，再同块修复）
+  if (fencedBlocks.length) {
+    let repairedFallback: Record<string, unknown> | undefined;
+    for (const block of fencedBlocks) {
+      const attempt = tryParseJsonDetailed(block);
+      if (attempt.ok) {
+        sawValidJsonContainer = true;
+        const parsed = asPlainObject(attempt.value);
+        if (parsed) return { object: parsed, repaired: false };
+        continue;
+      }
+      recordContainerSyntax(block, attempt);
+      if (!repairedFallback && block.startsWith('{') && budget.remainingCandidates > 0 && budget.remainingChars > 0) {
+        budget.remainingCandidates--;
+        const repaired = repairJsonInternal(block, 0, false, budget);
+        const repairedAttempt = tryParseRepairedSafe(repaired.text);
+        const parsed = repairedAttempt.ok ? asPlainObject(repairedAttempt.value) : undefined;
+        if (parsed) repairedFallback = parsed;
+      }
+    }
+    if (repairedFallback) return { object: repairedFallback, repaired: true };
+  }
+
+  // 3. 带前后说明文字的顶层对象流式扫描（先对有界平衡片段就地修复，跳过已扫对象，绝不捡取损坏根对象的嵌套子对象）
   for (let i = 0; i < text.length; i++) {
-    if (text[i] !== '{') continue;
-    const end = findBalancedJsonEnd(text, i);
-    if (end === -1) continue;
-    const slice = text.slice(i, end + 1);
-    const attempt = tryParseJsonDetailed(slice);
-    const parsed = attempt.ok ? asPlainObject(attempt.value) : undefined;
-    if (parsed) return { object: parsed, repaired: false };
-    if (looksLikeJsonContainerStart(text, i)) recordSyntax(slice, attempt);
+    if (budget.remainingCandidates <= 0 || budget.remainingChars <= 0) break;
+    if (text[i] !== '{' || !looksLikeJsonContainerStart(text, i)) continue;
+    budget.remainingCandidates--;
+
+    const end = findBalancedJsonEnd(text, i, budget);
+    if (end !== -1) {
+      const slice = text.slice(i, end + 1);
+      const attempt = tryParseJsonDetailed(slice);
+      if (attempt.ok) {
+        sawValidJsonContainer = true;
+        const parsed = asPlainObject(attempt.value);
+        if (parsed) return { object: parsed, repaired: false };
+        i = end;
+        continue;
+      }
+      recordContainerSyntax(slice, attempt);
+      const repaired = repairJsonInternal(slice, 0, false, budget);
+      const repairedAttempt = tryParseRepairedSafe(repaired.text);
+      const parsed = repairedAttempt.ok ? asPlainObject(repairedAttempt.value) : undefined;
+      if (parsed) return { object: parsed, repaired: true };
+      i = end;
+      continue;
+    }
+
+    const scan = repairJsonInternal(text, i, true, budget);
+    const rawSlice = text.slice(i, scan.endIndex + 1);
+    const rawAttempt = tryParseJsonDetailed(rawSlice);
+    if (rawAttempt.ok) {
+      sawValidJsonContainer = true;
+      const parsed = asPlainObject(rawAttempt.value);
+      if (parsed) return { object: parsed, repaired: false };
+    } else {
+      recordContainerSyntax(rawSlice, rawAttempt);
+      if (scan.closedRoot) {
+        const repairedAttempt = tryParseRepairedSafe(scan.text);
+        const parsed = repairedAttempt.ok ? asPlainObject(repairedAttempt.value) : undefined;
+        if (parsed) return { object: parsed, repaired: true };
+      }
+    }
+    if (!scan.closedRoot || scan.exhausted) break;
+    i = scan.endIndex;
   }
 
-  const repairQueue: RepairCandidate[] = [
-    ...fencedBlocks.map(block => ({ raw: block, repaired: repairJsonText(block).trim() })),
-    ...collectRepairCandidates(text),
-  ];
-  const tried = new Set<string>();
-  for (const candidate of repairQueue) {
-    if (tried.has(candidate.repaired) || !candidate.repaired.startsWith('{')) continue;
-    tried.add(candidate.repaired);
-    if (!firstSyntaxError) recordSyntax(candidate.raw, tryParseJsonDetailed(candidate.raw));
-    const repairedAttempt = tryParseJsonDetailed(candidate.repaired);
-    if (!repairedAttempt.ok) continue;
-    const parsed = asPlainObject(repairedAttempt.value);
-    if (parsed) return { object: parsed, repaired: true };
-  }
-
-  if (firstSyntaxError) {
-    return { errorKind: 'syntax', syntaxError: firstSyntaxError };
+  const syntaxError = containerSyntaxError ?? (!sawValidJsonContainer ? directSyntaxError : undefined);
+  if (syntaxError) {
+    return { errorKind: 'syntax', syntaxError };
   }
   return { errorKind: 'not_object' };
 }

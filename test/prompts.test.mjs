@@ -730,3 +730,76 @@ test('memory extraction repairs unescaped quotes without retry and includes expl
     store.close();
   }
 });
+
+test('JSON repair handles CodeRabbit edge cases: bounded same-line prose, duplicate keys, lone comma, sanitized diagnostics, work budget, span classification, and root-vs-nested objects', () => {
+  // 1. Same-line trailing prose around a balanced object with unescaped quotes
+  const sameLineObj = extractJsonObjectDetailed('Result: {"summary":"Use "WAL" for reads"} Done.');
+  assert.equal(sameLineObj.repaired, true);
+  assert.equal(sameLineObj.object?.summary, 'Use "WAL" for reads');
+
+  // 2. Duplicate key protection during quote repair
+  const embeddedDupKey = extractJsonObjectDetailed('{"summary": "Use "WAL", "summary": "only for readers" on startup"}');
+  assert.equal(embeddedDupKey.repaired, true);
+  assert.equal(embeddedDupKey.object?.summary, 'Use "WAL", "summary": "only for readers" on startup');
+
+  const realDupKeyAfterRepair = extractJsonObjectDetailed('{"a": 1, "summary": "Use "WAL"", "a": 2}');
+  assert.equal(realDupKeyAfterRepair.object, undefined);
+  assert.equal(realDupKeyAfterRepair.errorKind, 'syntax');
+
+  // 3. Lone comma must NOT be repaired into an empty array/object, while real trailing comma still works
+  assert.equal(extractJsonArrayDetailed('[,]').errorKind, 'syntax');
+  assert.equal(extractJsonArrayDetailed('[1,,]').errorKind, 'syntax');
+  assert.equal(extractJsonObjectDetailed('{,}').errorKind, 'syntax');
+  assert.deepEqual(extractJsonArrayDetailed('[]').items, []);
+  const trailingCommaRes = extractJsonArrayDetailed('[{},]');
+  assert.equal(trailingCommaRes.repaired, true);
+  assert.deepEqual(trailingCommaRes.items, [{}]);
+
+  // 4. Syntax diagnostics must NOT leak raw model text (Node 24 JSON.parse snippets)
+  const secretToken = 'SENSITIVE_MODEL_SNIPPET_98765';
+  const sanitized = extractJsonArrayDetailed(`[{"content": ${secretToken}}]`);
+  assert.equal(sanitized.errorKind, 'syntax');
+  assert.ok(sanitized.syntaxError);
+  assert.doesNotMatch(sanitized.syntaxError, new RegExp(secretToken));
+
+  // 5. Overlapping incomplete prefixes stay bounded in time and work
+  const overlapping = '{"summary":'.repeat(2000);
+  const startedAt = Date.now();
+  const boundedObj = extractJsonObjectDetailed(overlapping);
+  const boundedArr = extractJsonArrayDetailed(overlapping);
+  assert.ok(Date.now() - startedAt < 500, 'repair scan should stay bounded under pathological input');
+  assert.equal(boundedObj.errorKind, 'syntax');
+  assert.equal(boundedArr.errorKind, 'syntax');
+
+  // 6. Valid non-array JSON followed by prose classifies as not_array (not syntax)
+  const wrappedNonArray = extractJsonArrayDetailed('Result: {"status":"ok"}\nDone.', ['scenes', 'memories']);
+  assert.equal(wrappedNonArray.errorKind, 'not_array');
+  assert.equal(wrappedNonArray.syntaxError, undefined);
+  const bareWithProseNonArray = extractJsonArrayDetailed('{"status":"ok"}\nDone.', ['scenes', 'memories']);
+  assert.equal(bareWithProseNonArray.errorKind, 'not_array');
+  assert.equal(bareWithProseNonArray.syntaxError, undefined);
+
+  // 7. Never substitute a nested object for a damaged root synthesis object
+  const repairableRoot = extractJsonObjectDetailed(
+    '{"summary":"Use "WAL" for reads","example":{"summary":"Example only"},"conflict_ids":["m1","m2"]}',
+  );
+  assert.equal(repairableRoot.repaired, true);
+  assert.equal(repairableRoot.object?.summary, 'Use "WAL" for reads');
+  assert.deepEqual(repairableRoot.object?.conflict_ids, ['m1', 'm2']);
+
+  const brokenRootWithNested = extractJsonObjectDetailed(
+    '{"summary": unrepairable_token, "example":{"summary":"Example only"},"conflict_ids":["m1","m2"]}',
+  );
+  assert.equal(brokenRootWithNested.object, undefined);
+  assert.equal(brokenRootWithNested.errorKind, 'syntax');
+
+  const brokenProseRootWithNested = extractJsonObjectDetailed(
+    'Result: {"summary": unrepairable_token, "example":{"summary":"Example only"}} Done.',
+  );
+  assert.equal(brokenProseRootWithNested.object, undefined);
+  assert.equal(brokenProseRootWithNested.errorKind, 'syntax');
+
+  const standaloneWithProse = extractJsonObjectDetailed('Result: {"summary":"Standalone object"} Done.');
+  assert.equal(standaloneWithProse.repaired, false);
+  assert.equal(standaloneWithProse.object?.summary, 'Standalone object');
+});
