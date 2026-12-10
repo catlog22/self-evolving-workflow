@@ -412,6 +412,11 @@ function ensureUsageSchema(db: DatabaseSync): void {
   ensureColumn(db, 'memory_usage', 'last_feedback_at', 'TEXT');
 }
 
+function ensureRecordLifecycleSchema(db: DatabaseSync): void {
+  ensureColumn(db, 'memory_records', 'status', "TEXT NOT NULL DEFAULT 'active'");
+  ensureColumn(db, 'memory_records', 'superseded_by', 'TEXT');
+}
+
 function ensureHierarchySchema(db: DatabaseSync): void {
   ensureColumn(db, 'memory_records', 'tier', "TEXT NOT NULL DEFAULT 'hot'");
   ensureColumn(db, 'memory_records', 'record_kind', "TEXT NOT NULL DEFAULT 'atomic'");
@@ -531,8 +536,7 @@ export class MemoryStore {
         CREATE INDEX IF NOT EXISTS memory_history_record ON memory_history (namespace, id, key);
         ${USAGE_TABLE_SQL};
       `);
-      ensureColumn(this.db, 'memory_records', 'status', "TEXT NOT NULL DEFAULT 'active'");
-      ensureColumn(this.db, 'memory_records', 'superseded_by', 'TEXT');
+      ensureRecordLifecycleSchema(this.db);
       ensureUsageSchema(this.db);
       ensureHierarchySchema(this.db);
     } catch (error) {
@@ -584,13 +588,13 @@ export class MemoryStore {
     const tierUpdatedExpr = cols.has('tier_updated_at') ? 'm.tier_updated_at AS tierUpdatedAt' : 'NULL AS tierUpdatedAt';
     const cooldownExpr = cols.has('cooldown_until') ? 'm.cooldown_until AS cooldownUntil' : 'NULL AS cooldownUntil';
     const fuzzyCountExpr = hasMembers
-      ? `(SELECT count(*) FROM memory_fuzzy_members fm JOIN memory_records mr ON mr.key = fm.member_key WHERE fm.fuzzy_key = m.key AND fm.member_state = 'folded' AND mr.status = 'active') AS fuzzyMemberCount`
+      ? `(SELECT count(*) FROM memory_fuzzy_members fm JOIN memory_records mr ON mr.key = fm.member_key WHERE fm.fuzzy_key = m.key AND fm.member_state = 'folded' ${cols.has('status') ? "AND mr.status = 'active'" : ''}) AS fuzzyMemberCount`
       : '0 AS fuzzyMemberCount';
     const fuzzyTotalExpr = hasMembers
       ? `(SELECT count(*) FROM memory_fuzzy_members fm WHERE fm.fuzzy_key = m.key AND fm.member_state != 'detached') AS fuzzyTotalMemberCount`
       : '0 AS fuzzyTotalMemberCount';
     const parentFuzzyExpr = hasMembers
-      ? `(SELECT json_group_array(fid) FROM (SELECT pf.id AS fid FROM memory_fuzzy_members fm JOIN memory_records pf ON pf.key = fm.fuzzy_key WHERE fm.member_key = m.key AND fm.member_state != 'detached' AND pf.status = 'active' ORDER BY pf.id)) AS parentFuzzyIdsJson`
+      ? `(SELECT json_group_array(fid) FROM (SELECT pf.id AS fid FROM memory_fuzzy_members fm JOIN memory_records pf ON pf.key = fm.fuzzy_key WHERE fm.member_key = m.key AND fm.member_state != 'detached' ${cols.has('status') ? "AND pf.status = 'active'" : ''} ORDER BY pf.id)) AS parentFuzzyIdsJson`
       : "'[]' AS parentFuzzyIdsJson";
     return `${baseRecordFields}, ${statusExpr}, ${supersededExpr}, ${tierExpr}, ${recordKindExpr}, ${topicExpr}, ${tagsExpr}, ${synthExpr}, ${tierUpdatedExpr}, ${cooldownExpr}, ${fuzzyCountExpr}, ${fuzzyTotalExpr}, ${parentFuzzyExpr}`;
   }
@@ -685,7 +689,7 @@ export class MemoryStore {
           SELECT m.id AS memberId
           FROM memory_fuzzy_members fm
           JOIN memory_records m ON m.key = fm.member_key
-          WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active' AND m.record_kind = 'atomic'
+          WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' ${cols.has('status') ? "AND m.status = 'active'" : ''} AND m.record_kind = 'atomic'
           ORDER BY m.id ASC
         `).all(memoryKey) as Array<{ memberId: string }>).map(item => item.memberId)
       : [];
@@ -982,9 +986,15 @@ export class MemoryStore {
     let writer: DatabaseSync | undefined;
     try {
       writer = openDb(this.filePath);
-      ensureUsageSchema(writer);
-      ensureHierarchySchema(writer);
-      transaction(writer, () => run(writer!));
+      transaction(writer, () => {
+        ensureRecordLifecycleSchema(writer!);
+        ensureUsageSchema(writer!);
+        ensureHierarchySchema(writer!);
+        run(writer!);
+      });
+      // 只读连接可能已缓存旧结构；迁移后重新探测。
+      this.columnCache.clear();
+      this.tableNames = undefined;
     } catch (error) {
       // 只读目录或锁冲突时降级保留检索可用性，其余异常打印告警。
       this.warnUsageFailure(error);
@@ -1335,7 +1345,7 @@ export class MemoryStore {
       SELECT pf.id AS fuzzyId
       FROM memory_fuzzy_members fm
       JOIN memory_records pf ON pf.key = fm.fuzzy_key
-      WHERE fm.member_key = ? ${stateSql} AND pf.status = 'active'
+      WHERE fm.member_key = ? ${stateSql} ${this.tableColumns('memory_records').has('status') ? "AND pf.status = 'active'" : ''}
       ORDER BY pf.id ASC
     `).all(...args) as Array<{ fuzzyId: string }>;
     return rows.map(row => row.fuzzyId);
@@ -1513,7 +1523,7 @@ export class MemoryStore {
     const rows = this.db!.prepare(`
       SELECT id, tier, record_kind AS recordKind, topic, tags_json AS tagsJson
       FROM memory_records
-      WHERE namespace = ? AND status = 'active' AND topic != ''
+      WHERE namespace = ? ${cols.has('status') ? "AND status = 'active'" : ''} AND topic != ''
       ORDER BY topic ASC, id ASC
     `).all(this.namespace) as Array<{
       id: string; tier: string; recordKind: string; topic: string; tagsJson: string;
