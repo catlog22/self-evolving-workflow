@@ -1,5 +1,6 @@
 import { existsSync } from 'node:fs';
 import { CodeGraph } from '../code.js';
+import { codeGraphBackend } from '../codegraph-sdk.js';
 import { InputError, requireText } from '../common.js';
 import type { KnowledgeReads, KnowledgeQueryItem } from '../knowledge-reads.js';
 import { readEvolveSessions, workflowDbPath } from '../runtime/session-queries.js';
@@ -148,6 +149,7 @@ export async function handleCodeCommand(env: KnowledgeCliEnv): Promise<void> {
     return print(formatted);
   };
   switch (action) {
+    case 'backend': return print(codeGraphBackend(root));
     case 'build': return print(await code.build());
     case 'sync': return print(await code.sync());
     case 'search': {
@@ -204,6 +206,6 @@ export async function handleCodeCommand(env: KnowledgeCliEnv): Promise<void> {
       return outputGraphList(raw as unknown as RawCodeGraphItem[]);
     }
     default:
-      throw new InputError(`Unknown code command: ${action ?? ''}. Expected build, sync, search, graph, callers, callees or trace`);
+      throw new InputError(`Unknown code command: ${action ?? ''}. Expected backend, build, sync, search, graph, callers, callees or trace`);
   }
 }
