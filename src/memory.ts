@@ -172,6 +172,56 @@ export interface MemoryStoreOptions {
   readOnly?: boolean;
 }
 
+export interface ExpectedFuzzyRecordSnapshot {
+  id: string;
+  version: number;
+  content: string;
+  topic: string;
+  tags: readonly string[];
+  createdAt: string;
+  creationToken?: string | null;
+  foldedMemberIds?: readonly string[];
+}
+
+export interface FuzzyCommitSnapshot {
+  record: MemoryRecord;
+  expectedFuzzy: ExpectedFuzzyRecordSnapshot;
+  foldedMemberIds: string[];
+}
+
+export interface ExpectedMemberSnapshot {
+  id: string;
+  version: number;
+  content: string;
+  tier: MemoryTier;
+  topic?: string;
+  cooldownUntil?: string;
+}
+
+export interface FuzzyConsolidationCommitInput {
+  fuzzyInput: MemoryInput;
+  expectedFuzzy?: ExpectedFuzzyRecordSnapshot;
+  expectNewFuzzy?: boolean;
+  expectedMembers: readonly ExpectedMemberSnapshot[];
+  linkMemberIds?: readonly string[];
+  foldMembers?: boolean;
+  cluster?: {
+    id: string;
+    name: string;
+    keywords: readonly string[];
+    centroidVector?: readonly number[];
+    status?: 'active' | 'archived';
+  };
+  now?: string;
+}
+
+export interface FuzzyConsolidationCommitResult {
+  committed: boolean;
+  record?: MemoryRecord;
+  reason?: 'fuzzy_missing_or_changed' | 'fuzzy_membership_changed' | 'members_changed';
+  changedMemberIds?: string[];
+}
+
 export interface ExtractionProgress {
   phase: 'extract';
   batch: number;
@@ -370,6 +420,7 @@ function ensureHierarchySchema(db: DatabaseSync): void {
   ensureColumn(db, 'memory_records', 'synthesis_mode', 'TEXT');
   ensureColumn(db, 'memory_records', 'tier_updated_at', 'TEXT');
   ensureColumn(db, 'memory_records', 'cooldown_until', 'TEXT');
+  ensureColumn(db, 'memory_records', 'creation_token', 'TEXT');
   db.exec(HIERARCHY_TABLES_SQL);
   db.exec('CREATE INDEX IF NOT EXISTS idx_memory_records_tier_topic ON memory_records (namespace, status, tier, topic)');
 }
@@ -604,7 +655,210 @@ export class MemoryStore {
     return (await this.writeMany(inputs))!;
   }
 
-  private async writeMany(inputs: StoredMemoryInput[], advance?: () => boolean): Promise<MemoryRecord[] | undefined> {
+  /**
+   * 精确按 ID 读取单条记录（不执行前缀回退、不记录使用轨迹），供并发校验与重读使用。
+   */
+  getExact(id: string): MemoryRecord | undefined {
+    if (!this.hasTables('memory_records', 'memory_literals', 'memory_sources')) return undefined;
+    const row = this.db!.prepare(`SELECT ${this.selectRecordFields} FROM memory_records m WHERE namespace = ? AND id = ?`)
+      .get(this.namespace, id) as Row | undefined;
+    return row ? record(row) : undefined;
+  }
+
+  /**
+   * 精确按 ID 读取活跃模糊记录及其提交守卫快照（不做前缀回退），包含创建令牌与当前活跃 folded 成员集合。
+   */
+  getFuzzyCommitSnapshot(fuzzyId: string): FuzzyCommitSnapshot | undefined {
+    if (!this.hasTables('memory_records', 'memory_literals', 'memory_sources')) return undefined;
+    const cols = this.tableColumns('memory_records');
+    const tokenExpr = cols.has('creation_token') ? 'm.creation_token AS creationToken' : 'NULL AS creationToken';
+    const row = this.db!.prepare(
+      `SELECT ${this.selectRecordFields}, m.key AS memoryKey, ${tokenExpr}
+       FROM memory_records m WHERE m.namespace = ? AND m.id = ?`,
+    ).get(this.namespace, fuzzyId) as (Row & { memoryKey: number; creationToken: string | null }) | undefined;
+    if (!row) return undefined;
+    const { memoryKey, creationToken, ...recordRow } = row;
+    const rec = record(recordRow);
+    if (rec.status !== 'active' || rec.recordKind !== 'fuzzy') return undefined;
+    const foldedMemberIds = this.hasTables('memory_fuzzy_members')
+      ? (this.db!.prepare(`
+          SELECT m.id AS memberId
+          FROM memory_fuzzy_members fm
+          JOIN memory_records m ON m.key = fm.member_key
+          WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active' AND m.record_kind = 'atomic'
+          ORDER BY m.id ASC
+        `).all(memoryKey) as Array<{ memberId: string }>).map(item => item.memberId)
+      : [];
+    return {
+      record: rec,
+      foldedMemberIds,
+      expectedFuzzy: {
+        id: rec.id,
+        version: rec.version,
+        content: rec.content,
+        topic: rec.topic ?? '',
+        tags: rec.tags ?? [],
+        createdAt: rec.createdAt,
+        creationToken: creationToken ?? null,
+        foldedMemberIds,
+      },
+    };
+  }
+
+  /**
+   * 在单一 SQLite 写事务内完成模糊记忆提交前的乐观并发校验、模糊记录写入、成员折叠与簇元数据更新。
+   * 避免异步 LLM/embedding 等待期间的并发删除被复活、同 ID 替换覆盖、分类编辑丢失或成员并发变动导致旧摘要漏成员。
+   */
+  async commitFuzzyConsolidation(input: FuzzyConsolidationCommitInput): Promise<FuzzyConsolidationCommitResult> {
+    let failureReason: FuzzyConsolidationCommitResult['reason'];
+    let changedMemberIds: string[] = [];
+
+    const normalizedFuzzyId = typeof input.fuzzyInput.id === 'string'
+      ? input.fuzzyInput.id.trim()
+      : undefined;
+
+    const saved = await this.writeMany(
+      [input.fuzzyInput],
+      (db) => {
+        if (input.expectNewFuzzy && normalizedFuzzyId) {
+          const existing = db.prepare(
+            'SELECT status FROM memory_records WHERE namespace = ? AND id = ?',
+          ).get(this.namespace, normalizedFuzzyId) as { status: string } | undefined;
+          // 仅拒绝并发创建/已存在的活跃同 ID 记录；已归档的同 ID 模糊壳允许同一簇再次变冷时重新成簇激活。
+          if (existing && existing.status === 'active') {
+            failureReason = 'fuzzy_missing_or_changed';
+            return false;
+          }
+        }
+        if (input.expectedFuzzy) {
+          const latestFuzzy = db.prepare(
+            `SELECT key, status, record_kind AS recordKind, version, content, topic,
+              tags_json AS tagsJson, created_at AS createdAt, creation_token AS creationToken
+             FROM memory_records WHERE namespace = ? AND id = ?`,
+          ).get(this.namespace, input.expectedFuzzy.id) as {
+            key: number;
+            status: string;
+            recordKind: string;
+            version: number;
+            content: string;
+            topic: string | null;
+            tagsJson: string | null;
+            createdAt: string;
+            creationToken: string | null;
+          } | undefined;
+          const expectedTagsJson = JSON.stringify(normalizeTags(input.expectedFuzzy.tags));
+          const latestTagsJson = JSON.stringify(parseJsonStringArray(latestFuzzy?.tagsJson));
+          const expectedToken = input.expectedFuzzy.creationToken ?? null;
+          const latestToken = latestFuzzy?.creationToken ?? null;
+          if (
+            !latestFuzzy
+            || latestFuzzy.status !== 'active'
+            || normalizeRecordKind(latestFuzzy.recordKind) !== 'fuzzy'
+            || latestFuzzy.createdAt !== input.expectedFuzzy.createdAt
+            || latestToken !== expectedToken
+          ) {
+            failureReason = 'fuzzy_missing_or_changed';
+            return false;
+          }
+
+          if (input.expectedFuzzy.foldedMemberIds !== undefined) {
+            const currentFoldedIds = (db.prepare(`
+              SELECT m.id AS memberId
+              FROM memory_fuzzy_members fm
+              JOIN memory_records m ON m.key = fm.member_key
+              WHERE fm.fuzzy_key = ? AND fm.member_state = 'folded' AND m.status = 'active' AND m.record_kind = 'atomic'
+            `).all(latestFuzzy.key) as Array<{ memberId: string }>).map(item => item.memberId);
+            const currentFoldedSet = new Set(currentFoldedIds);
+            const expectedFoldedSet = new Set(input.expectedFuzzy.foldedMemberIds);
+            if (
+              currentFoldedSet.size !== expectedFoldedSet.size
+              || [...expectedFoldedSet].some(id => !currentFoldedSet.has(id))
+            ) {
+              failureReason = 'fuzzy_membership_changed';
+              return false;
+            }
+          }
+
+          if (
+            Number(latestFuzzy.version) !== input.expectedFuzzy.version
+            || latestFuzzy.content !== input.expectedFuzzy.content
+            || (latestFuzzy.topic ?? '').trim() !== input.expectedFuzzy.topic.trim()
+            || latestTagsJson !== expectedTagsJson
+          ) {
+            failureReason = 'fuzzy_missing_or_changed';
+            return false;
+          }
+        }
+
+        const selectMember = db.prepare(
+          `SELECT status, record_kind AS recordKind, tier, topic, cooldown_until AS cooldownUntil, version, content
+           FROM memory_records WHERE namespace = ? AND id = ?`,
+        );
+        const changed: string[] = [];
+        for (const expected of input.expectedMembers) {
+          const latest = selectMember.get(this.namespace, expected.id) as {
+            status: string;
+            recordKind: string;
+            tier: string;
+            topic: string | null;
+            cooldownUntil: string | null;
+            version: number;
+            content: string;
+          } | undefined;
+          const latestCooldown = latest?.cooldownUntil ?? undefined;
+          const topicMismatch = expected.topic !== undefined
+            && (latest?.topic ?? '').trim() !== expected.topic.trim();
+          if (
+            !latest
+            || latest.status !== 'active'
+            || normalizeRecordKind(latest.recordKind) !== 'atomic'
+            || Number(latest.version) !== expected.version
+            || latest.content !== expected.content
+            || normalizeMemoryTier(latest.tier, 'atomic') !== expected.tier
+            || topicMismatch
+            || latestCooldown !== (expected.cooldownUntil ?? undefined)
+          ) {
+            changed.push(expected.id);
+          }
+        }
+        if (changed.length > 0) {
+          failureReason = 'members_changed';
+          changedMemberIds = changed;
+          return false;
+        }
+        return true;
+      },
+      (db, records) => {
+        const fuzzyRecord = records[0];
+        if (!fuzzyRecord) return;
+        if (input.linkMemberIds?.length) {
+          this.linkFuzzyMembersInDb(db, fuzzyRecord.id, input.linkMemberIds, {
+            foldMembers: input.foldMembers !== false,
+            now: input.now,
+            exactIdsOnly: true,
+          });
+        }
+        if (input.cluster) {
+          this.upsertClusterInDb(db, { ...input.cluster, now: input.now });
+        }
+      },
+    );
+
+    if (!saved?.[0]) {
+      return {
+        committed: false,
+        reason: failureReason,
+        ...(changedMemberIds.length ? { changedMemberIds } : {}),
+      };
+    }
+    return { committed: true, record: saved[0] };
+  }
+
+  private async writeMany(
+    inputs: StoredMemoryInput[],
+    advance?: (db: DatabaseSync) => boolean,
+    afterWrite?: (db: DatabaseSync, records: MemoryRecord[]) => void,
+  ): Promise<MemoryRecord[] | undefined> {
     const db = this.writableDb();
     const prepared = await Promise.all(inputs.map(async input => {
       const content = requireText(input.content, 'content');
@@ -634,7 +888,9 @@ export class MemoryStore {
       };
     }));
     const now = new Date().toISOString();
-    return transaction(db, () => advance && !advance() ? undefined : prepared.map(input => {
+    return transaction(db, () => {
+      if (advance && !advance(db)) return undefined;
+      const saved = prepared.map(input => {
       // 覆盖前保留旧版本正文，仅在内容性字段变化时归档（重新嵌入不产生历史）。
       this.archive(db, input.id, now, 'update',
         `AND (content, type, scene, session, priority, source_ids, status, superseded_by) IS NOT (?, ?, ?, ?, ?, ?, ?, ?)`,
@@ -643,8 +899,8 @@ export class MemoryStore {
         INSERT INTO memory_records (
           namespace, id, content, type, scene, session, priority, status, superseded_by,
           tier, record_kind, topic, tags_json, synthesis_mode, tier_updated_at, cooldown_until,
-          source_ids, created_at, updated_at, version, vector, dimensions
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+          creation_token, source_ids, created_at, updated_at, version, vector, dimensions
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
         ON CONFLICT (namespace, id) DO UPDATE SET
           content=excluded.content, type=excluded.type, scene=excluded.scene, session=excluded.session,
           priority=excluded.priority, status=excluded.status, superseded_by=excluded.superseded_by,
@@ -652,6 +908,8 @@ export class MemoryStore {
           tags_json=excluded.tags_json, synthesis_mode=excluded.synthesis_mode,
           tier_updated_at=CASE WHEN memory_records.tier != excluded.tier THEN excluded.tier_updated_at ELSE COALESCE(memory_records.tier_updated_at, excluded.tier_updated_at) END,
           cooldown_until=excluded.cooldown_until,
+          creation_token=CASE WHEN memory_records.status != 'active' AND excluded.status = 'active' THEN excluded.creation_token ELSE memory_records.creation_token END,
+          created_at=CASE WHEN memory_records.status != 'active' AND excluded.status = 'active' THEN excluded.created_at ELSE memory_records.created_at END,
           source_ids=excluded.source_ids, updated_at=excluded.updated_at,
           version=memory_records.version+1, vector=excluded.vector, dimensions=excluded.dimensions
         WHERE (memory_records.content, memory_records.type, memory_records.scene, memory_records.session,
@@ -666,7 +924,7 @@ export class MemoryStore {
       `).get(this.namespace, input.id, input.content, input.type, input.scene, input.session,
         input.priority, input.status, input.supersededBy,
         input.tier, input.recordKind, input.topic, input.tagsJson, input.synthesisMode, now, input.cooldownUntil,
-        input.sourceIds, now, now,
+        randomUUID(), input.sourceIds, now, now,
         input.vector && JSON.stringify(input.vector), input.vector?.length ?? null);
       const key = row?.key ?? db.prepare('SELECT key FROM memory_records WHERE namespace = ? AND id = ?')
         .get(this.namespace, input.id)?.key;
@@ -698,7 +956,10 @@ export class MemoryStore {
             END`).run(key, computeUsageContentHash(input.content), now);
       }
       return this.get(input.id, { trackUsage: false })!;
-    }));
+    });
+      afterWrite?.(db, saved);
+      return saved;
+    });
   }
 
   private warnUsageFailure(error: unknown): void {
@@ -1080,6 +1341,45 @@ export class MemoryStore {
     return rows.map(row => row.fuzzyId);
   }
 
+  private linkFuzzyMembersInDb(
+    db: DatabaseSync,
+    fuzzyId: string,
+    memberIds: readonly string[],
+    options: { foldMembers?: boolean; now?: string; exactIdsOnly?: boolean } = {},
+  ): number {
+    const resolveTarget = (idOrPrefix: string) => {
+      const resolved = this.resolveRecordKey(idOrPrefix);
+      if (!resolved) return undefined;
+      if (options.exactIdsOnly && resolved.id !== idOrPrefix) return undefined;
+      return resolved;
+    };
+    const fuzzy = resolveTarget(fuzzyId);
+    if (!fuzzy) throw new InputError(`Fuzzy memory not found: ${fuzzyId}`);
+    const now = options.now ?? new Date().toISOString();
+    const foldMembers = options.foldMembers !== false;
+    let linked = 0;
+    const upsertEdge = db.prepare(`
+      INSERT INTO memory_fuzzy_members (fuzzy_key, member_key, member_state, added_at, promoted_at)
+      VALUES (?, ?, 'folded', ?, NULL)
+      ON CONFLICT (fuzzy_key, member_key) DO UPDATE SET
+        member_state = 'folded',
+        added_at = excluded.added_at,
+        promoted_at = NULL
+    `);
+    const foldMember = db.prepare(`
+      UPDATE memory_records SET tier = 'deep', tier_updated_at = ?
+      WHERE key = ? AND record_kind = 'atomic' AND status = 'active'
+    `);
+    for (const memberId of [...new Set(memberIds)]) {
+      const member = resolveTarget(memberId);
+      if (!member || member.key === fuzzy.key || member.recordKind !== 'atomic') continue;
+      upsertEdge.run(fuzzy.key, member.key, now);
+      if (foldMembers) foldMember.run(now, member.key);
+      linked++;
+    }
+    return linked;
+  }
+
   /**
    * 建立模糊记忆与底层成员的多对多关联，按需将成员下沉到 deep 层。
    */
@@ -1089,33 +1389,7 @@ export class MemoryStore {
     options: { foldMembers?: boolean; now?: string } = {},
   ): number {
     const db = this.writableDb();
-    const fuzzy = this.resolveRecordKey(fuzzyId);
-    if (!fuzzy) throw new InputError(`Fuzzy memory not found: ${fuzzyId}`);
-    const now = options.now ?? new Date().toISOString();
-    const foldMembers = options.foldMembers !== false;
-    return transaction(db, () => {
-      let linked = 0;
-      const upsertEdge = db.prepare(`
-        INSERT INTO memory_fuzzy_members (fuzzy_key, member_key, member_state, added_at, promoted_at)
-        VALUES (?, ?, 'folded', ?, NULL)
-        ON CONFLICT (fuzzy_key, member_key) DO UPDATE SET
-          member_state = 'folded',
-          added_at = excluded.added_at,
-          promoted_at = NULL
-      `);
-      const foldMember = db.prepare(`
-        UPDATE memory_records SET tier = 'deep', tier_updated_at = ?
-        WHERE key = ? AND record_kind = 'atomic' AND status = 'active'
-      `);
-      for (const memberId of [...new Set(memberIds)]) {
-        const member = this.resolveRecordKey(memberId);
-        if (!member || member.key === fuzzy.key || member.recordKind !== 'atomic') continue;
-        upsertEdge.run(fuzzy.key, member.key, now);
-        if (foldMembers) foldMember.run(now, member.key);
-        linked++;
-      }
-      return linked;
-    });
+    return transaction(db, () => this.linkFuzzyMembersInDb(db, fuzzyId, memberIds, options));
   }
 
   setTier(
@@ -1167,15 +1441,17 @@ export class MemoryStore {
     return this.get(target.id, { trackUsage: false });
   }
 
-  upsertCluster(input: {
-    id: string;
-    name: string;
-    keywords: readonly string[];
-    centroidVector?: readonly number[];
-    status?: 'active' | 'archived';
-    now?: string;
-  }): void {
-    const db = this.writableDb();
+  private upsertClusterInDb(
+    db: DatabaseSync,
+    input: {
+      id: string;
+      name: string;
+      keywords: readonly string[];
+      centroidVector?: readonly number[];
+      status?: 'active' | 'archived';
+      now?: string;
+    },
+  ): void {
     const now = input.now ?? new Date().toISOString();
     const keywords = normalizeTags(input.keywords);
     db.prepare(`
@@ -1197,6 +1473,17 @@ export class MemoryStore {
       now,
       now,
     );
+  }
+
+  upsertCluster(input: {
+    id: string;
+    name: string;
+    keywords: readonly string[];
+    centroidVector?: readonly number[];
+    status?: 'active' | 'archived';
+    now?: string;
+  }): void {
+    this.upsertClusterInDb(this.writableDb(), input);
   }
 
   listClusters(status: 'active' | 'archived' | 'all' = 'active'): MemoryClusterRecord[] {

@@ -9,16 +9,24 @@ import type { ConflictStatus } from '../knowledge-telemetry.js';
 import type { CandidateRouteState } from '../closeout.js';
 import type { HistoryEntryRole } from '../history/transcript-adapters.js';
 import type { MemoryConfigScope, MemoryHost } from '../memory-config.js';
+import type { ConsolidationMode } from '../memory-consolidate.js';
+import { normalizeCloseoutStateFilter } from '../native-closeout.js';
 import type { AgentMode, AgentSessionStatus, WorktreeSpec } from '../orchestrator/types.js';
 import { normalizeKnowledgeScope, type PanelServerOptions } from './context.js';
 import { createPanelServices, type PanelServices } from './index.js';
-import type { ProposeWikiChangeInput } from './kb-service.js';
+import {
+  normalizeMemoryTierFilter,
+  normalizeRecordKindFilter,
+  type ProposeWikiChangeInput,
+} from './kb-service.js';
 
 export const PANEL_API_VERSION = 1;
 export const PANEL_TOKEN_ENV = 'EVOLVE_PANEL_TOKEN';
 export const PANEL_API_CAPABILITIES = [
   'triage',
   'kb',
+  'kb-tiers',
+  'kb-consolidate',
   'telemetry',
   'sessions',
   'codegraph',
@@ -232,11 +240,18 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
     })],
     ['/api/v1/overview', (url, ws) => services.triage.getOverview(normalizeKnowledgeScope(qStr(url, 'scope')), ws)],
     ['/api/v1/workspaces', () => ({ current: services.manager.getRoot(), workspaces: services.manager.listWorkspaces() })],
-    ['/api/v1/triage', (_url, ws) => services.triage.getTriage(ws)],
+    ['/api/v1/triage', (url, ws) => services.triage.getTriage(ws, {
+      closeoutState: normalizeCloseoutStateFilter(qStr(url, 'closeoutState')),
+    })],
     ['/api/v1/kb/list', (url, ws) => services.kb.listRecords({
       scope: normalizeKnowledgeScope(qStr(url, 'scope')),
       kind: qStr(url, 'kind') as KnowledgeKind | undefined,
       status: qStr(url, 'status') as KnowledgeStatus | 'all' | undefined,
+      tier: normalizeMemoryTierFilter(qStr(url, 'tier')),
+      recordKind: normalizeRecordKindFilter(qStr(url, 'recordKind')),
+      topic: qStr(url, 'topic'),
+      tag: qStr(url, 'tag'),
+      withinFuzzyId: qStr(url, 'withinFuzzyId'),
       limit: qInt(url, 'limit'),
       page: qInt(url, 'page'),
       includeHistory: qBool(url, 'includeHistory'),
@@ -247,6 +262,12 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
       from: qStr(url, 'from'),
       scope: normalizeKnowledgeScope(qStr(url, 'scope')),
       kind: qStr(url, 'kind') as KnowledgeKind | undefined,
+      tier: normalizeMemoryTierFilter(qStr(url, 'tier')),
+      recordKind: normalizeRecordKindFilter(qStr(url, 'recordKind')),
+      topic: qStr(url, 'topic'),
+      tag: qStr(url, 'tag'),
+      withinFuzzyId: qStr(url, 'withinFuzzyId'),
+      expandFuzzy: qBool(url, 'expandFuzzy'),
       task: qStr(url, 'task'),
       paths: qList(url, 'path'),
       categories: qList(url, 'category'),
@@ -261,9 +282,11 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
         scope: normalizeKnowledgeScope(qStr(url, 'scope')),
         kind: qStr(url, 'kind') as KnowledgeKind | undefined,
         resolved: qBool(url, 'resolved'),
+        includeMembers: qBool(url, 'includeMembers'),
       },
       ws,
     )],
+    ['/api/v1/kb/topics', (url, ws) => services.kb.listTopics(normalizeKnowledgeScope(qStr(url, 'scope')), ws)],
     ['/api/v1/wiki/changes', (url, ws) => services.kb.listChanges({
       scope: qStr(url, 'scope') === 'global' ? 'global' : 'project',
       entry: qStr(url, 'entry'),
@@ -387,6 +410,35 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
       normalizeKnowledgeScope(body.scope),
       ws,
     )],
+    ['/api/v1/kb/consolidate', (body, _url, ws) => {
+      const rawScope = body.scope;
+      if (rawScope !== undefined && rawScope !== null && rawScope !== '' && rawScope !== 'project' && rawScope !== 'global') {
+        throw new InputError('scope must be project or global');
+      }
+      if (body.mode !== undefined && (typeof body.mode !== 'string' || !body.mode.trim())) {
+        throw new InputError('Invalid consolidate mode (expected auto, extractive or llm)');
+      }
+      if (body.dryRun !== undefined && typeof body.dryRun !== 'boolean') {
+        throw new InputError('dryRun must be a boolean');
+      }
+      if (body.forceFold !== undefined && typeof body.forceFold !== 'boolean') {
+        throw new InputError('forceFold must be a boolean');
+      }
+      if (body.minClusterSize !== undefined && typeof body.minClusterSize !== 'number') {
+        throw new InputError('minClusterSize must be an integer between 2 and 50');
+      }
+      if (body.maxFuzzyParents !== undefined && typeof body.maxFuzzyParents !== 'number') {
+        throw new InputError('maxFuzzyParents must be an integer between 1 and 10');
+      }
+      return services.kb.consolidate({
+        scope: rawScope === 'global' ? 'global' : 'project',
+        mode: typeof body.mode === 'string' ? body.mode.trim() as ConsolidationMode : undefined,
+        dryRun: body.dryRun === true,
+        minClusterSize: body.minClusterSize,
+        maxFuzzyParents: body.maxFuzzyParents,
+        forceFold: body.forceFold === true,
+      }, ws);
+    }],
     ['/api/v1/wiki/propose', (body, _url, ws) => services.kb.proposeChange(
       body as unknown as ProposeWikiChangeInput,
       ws,

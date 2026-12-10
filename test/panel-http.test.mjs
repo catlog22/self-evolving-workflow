@@ -1,4 +1,4 @@
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { strict as assert } from 'node:assert';
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -108,6 +108,11 @@ test('createPanelServer supports full KB CRUD, governed Wiki diff/CAS apply, wor
   const handle = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot });
   const { url, token } = await handle.start();
   t.after(() => handle.close());
+
+  const health = await apiJson(url, token, '/api/v1/health');
+  assert.equal(health.status, 200, health.raw);
+  assert.ok(health.body.capabilities.includes('kb-tiers'));
+  assert.ok(health.body.capabilities.includes('kb-consolidate'));
 
   // Connect SSE stream
   const abortController = new AbortController();
@@ -413,5 +418,273 @@ test('CodeGraph.getOverview excludes contains/imports edges and internal callers
   assert.deepEqual(
     overview.hubs.map(h => ({ id: h.id, callers: h.callers })),
     [{ id: 'fn:run', callers: 1 }],
+  );
+});
+
+test('panel HTTP API supports v0.11 memory tiers, topics, fuzzy drill-down, and consolidate', async t => {
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+  const handle = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot });
+  const { url, token } = await handle.start();
+  t.after(() => handle.close());
+
+  const health = await apiJson(url, token, '/api/v1/health');
+  assert.equal(health.status, 200, health.raw);
+  assert.ok(health.body.capabilities.includes('kb-tiers'));
+  assert.ok(health.body.capabilities.includes('kb-consolidate'));
+
+  const memories = [
+    'SQLite WAL mode avoids SQLITE_BUSY errors during parallel panel reads in src/memory.ts.',
+    'SQLite busy_timeout should stay at 5000ms for concurrent memory writes in src/memory.ts.',
+    'SQLite readonly connections should skip journal mode mutations in src/memory.ts.',
+  ];
+  for (const content of memories) {
+    const added = await apiJson(url, token, '/api/v1/kb/episodic', {
+      method: 'POST',
+      body: JSON.stringify({
+        content,
+        type: 'verified_fix',
+        scene: 'debug',
+        scope: 'project',
+        topic: 'sqlite-concurrency',
+        tags: ['sqlite', 'wal'],
+      }),
+    });
+    assert.equal(added.status, 200, added.raw);
+  }
+
+  // Invalid tier/mode/scope/numeric options rejected with 400
+  const badTier = await apiJson(url, token, '/api/v1/kb/list?tier=invalid');
+  assert.equal(badTier.status, 400);
+  const badMode = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ mode: 'bogus' }),
+  });
+  assert.equal(badMode.status, 400);
+  const badModeType = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ mode: 123 }),
+  });
+  assert.equal(badModeType.status, 400);
+  const badScope = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ scope: 'local' }),
+  });
+  assert.equal(badScope.status, 400);
+  const badMinCluster = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ minClusterSize: '3' }),
+  });
+  assert.equal(badMinCluster.status, 400);
+  const badDryRun = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({ dryRun: 'true' }),
+  });
+  assert.equal(badDryRun.status, 400);
+
+  // Dry-run consolidate previews without folding
+  const dryRun = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({
+      scope: 'project',
+      mode: 'extractive',
+      dryRun: true,
+      forceFold: true,
+      minClusterSize: 3,
+    }),
+  });
+  assert.equal(dryRun.status, 200, dryRun.raw);
+  assert.equal(dryRun.body.dry_run, true);
+  assert.ok(dryRun.body.summary.members_folded >= 3);
+
+  // Actual consolidate creates fuzzy summary and folds members to deep
+  const consolidated = await apiJson(url, token, '/api/v1/kb/consolidate', {
+    method: 'POST',
+    body: JSON.stringify({
+      scope: 'project',
+      mode: 'extractive',
+      dryRun: false,
+      forceFold: true,
+      minClusterSize: 3,
+    }),
+  });
+  assert.equal(consolidated.status, 200, consolidated.raw);
+  assert.equal(consolidated.body.dry_run, false);
+  assert.ok(consolidated.body.summary.fuzzy_created >= 1);
+
+  // Overview exposes episodicByTier
+  const overview = await apiJson(url, token, '/api/v1/overview?scope=project');
+  assert.equal(overview.status, 200, overview.raw);
+  assert.ok(overview.body.counts.episodicByTier);
+  assert.ok(overview.body.counts.episodicByTier.fuzzy >= 1);
+  assert.ok(overview.body.counts.episodicByTier.deep >= 3);
+
+  // Topics endpoint reports topic breakdown
+  const topics = await apiJson(url, token, '/api/v1/kb/topics?scope=project');
+  assert.equal(topics.status, 200, topics.raw);
+  assert.ok(topics.body.total >= 1);
+  assert.ok(topics.body.topics.some(item => item.topic === 'sqlite-concurrency' && item.fuzzy >= 1 && item.deep >= 3));
+
+  // List by tier=fuzzy returns fuzzy record with v0.11 fields preserved
+  const fuzzyList = await apiJson(url, token, '/api/v1/kb/list?scope=project&kind=episodic&tier=fuzzy');
+  assert.equal(fuzzyList.status, 200, fuzzyList.raw);
+  assert.equal(fuzzyList.body.results.length, 1);
+  const fuzzy = fuzzyList.body.results[0];
+  assert.equal(fuzzy.tier, 'fuzzy');
+  assert.equal(fuzzy.recordKind, 'fuzzy');
+  assert.equal(fuzzy.topic, 'sqlite-concurrency');
+  assert.ok(Array.isArray(fuzzy.tags));
+  assert.equal(fuzzy.fuzzyMemberCount, 3);
+
+  // List by tier=deep exposes folded members
+  const deepList = await apiJson(url, token, '/api/v1/kb/list?scope=project&kind=episodic&tier=deep');
+  assert.equal(deepList.status, 200, deepList.raw);
+  assert.equal(deepList.body.results.length, 3);
+  assert.ok(deepList.body.results.every(item => item.tier === 'deep' && Array.isArray(item.parentFuzzyIds)));
+
+  // List withinFuzzyId returns cluster members
+  const withinList = await apiJson(url, token, `/api/v1/kb/list?scope=project&kind=episodic&withinFuzzyId=${encodeURIComponent(fuzzy.rawId)}`);
+  assert.equal(withinList.status, 200, withinList.raw);
+  assert.equal(withinList.body.results.length, 3);
+
+  // Detail includes fuzzyMembers and consolidates lineage
+  const detail = await apiJson(url, token, `/api/v1/kb/item?id=${encodeURIComponent(fuzzy.rawId)}&scope=project&includeMembers=true`);
+  assert.equal(detail.status, 200, detail.raw);
+  assert.equal(detail.body.record.recordKind, 'fuzzy');
+  assert.equal(detail.body.record.fuzzyMembers.length, 3);
+  assert.ok(detail.body.record.fuzzyMembers.every(m => m.state === 'folded' && m.member && m.member.tier === 'deep'));
+  assert.ok(Array.isArray(detail.body.lineage.consolidates));
+  assert.ok(detail.body.lineage.consolidates.length >= 3);
+
+  // Search within fuzzy cluster & expandFuzzy
+  const withinSearch = await apiJson(url, token, `/api/v1/kb/search?q=5000ms&scope=project&from=kb&withinFuzzyId=${encodeURIComponent(fuzzy.rawId)}`);
+  assert.equal(withinSearch.status, 200, withinSearch.raw);
+  assert.ok(withinSearch.body.results.some(item => String(item.content || '').includes('5000ms')));
+
+  const expandedSearch = await apiJson(url, token, '/api/v1/kb/search?q=SQLite&scope=project&from=kb&expandFuzzy=true');
+  assert.equal(expandedSearch.status, 200, expandedSearch.raw);
+  const hitFuzzy = expandedSearch.body.results.find(item => item.recordKind === 'fuzzy');
+  assert.ok(hitFuzzy);
+  assert.ok(Array.isArray(hitFuzzy.expandedMembers) && hitFuzzy.expandedMembers.length >= 1);
+});
+
+test('GET /api/v1/overview restricts episodicByTier to requested project or global scope', async t => {
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+  const { MemoryStore, defaultMemoryDbPath } = await import('../dist/memory.js');
+
+  const projMem = new MemoryStore(defaultMemoryDbPath(root));
+  const globMem = new MemoryStore(defaultMemoryDbPath(globalRoot));
+  try {
+    await projMem.create({
+      id: 'proj-hot-1',
+      content: 'Project hot episodic record for scope isolation test',
+      tier: 'hot',
+    });
+    const gRec = await globMem.create({
+      id: 'glob-warm-1',
+      content: 'Global warm episodic record for scope isolation test',
+    });
+    globMem.setTier(gRec.id, 'warm');
+  } finally {
+    projMem.close();
+    globMem.close();
+  }
+
+  const server = createPanelServer(root, { port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  const projOverview = await apiJson(url, token, '/api/v1/overview?scope=project');
+  assert.equal(projOverview.status, 200, projOverview.raw);
+  assert.deepEqual(projOverview.body.counts.episodicByTier, { hot: 1, warm: 0, fuzzy: 0, deep: 0 });
+
+  const globOverview = await apiJson(url, token, '/api/v1/overview?scope=global');
+  assert.equal(globOverview.status, 200, globOverview.raw);
+  assert.deepEqual(globOverview.body.counts.episodicByTier, { hot: 0, warm: 1, fuzzy: 0, deep: 0 });
+
+  const localOverview = await apiJson(url, token, '/api/v1/overview?scope=local');
+  assert.equal(localOverview.status, 200, localOverview.raw);
+  assert.deepEqual(localOverview.body.counts.episodicByTier, { hot: 1, warm: 1, fuzzy: 0, deep: 0 });
+});
+
+test('GET /api/v1/triage and kb closeouts support optional closeout state filtering while preserving defaults', async t => {
+  const f = fixture('panel-http-closeouts-');
+  t.after(f.cleanup);
+  const root = f.root;
+  const globalRoot = await tempDir(t);
+  const { workflowDbPath, ensureNativeCloseouts } = await import('../dist/runtime/session-queries.js');
+
+  const store = new WorkflowStore(root);
+  try {
+    store.open('sess-pend', 'Pending session', 'Pending closeout session', [{ id: 's1', command: 'ew-analyze', args: [] }], { actor: 'tester' });
+    store.open('sess-fail', 'Failed session', 'Failed closeout session', [{ id: 's1', command: 'ew-analyze', args: [] }], { actor: 'tester' });
+    store.open('sess-done', 'Done session', 'Completed closeout session', [{ id: 's1', command: 'ew-analyze', args: [] }], { actor: 'tester' });
+  } finally {
+    store.close();
+  }
+
+  const db = new DatabaseSync(workflowDbPath(root));
+  try {
+    ensureNativeCloseouts(db);
+    const receipt = JSON.stringify({ messages: [{ id: 'm1', role: 'user', timestamp: '2026-12-07T00:00:00Z', content: 'hello' }] });
+    const insert = db.prepare(`INSERT INTO native_closeouts
+      (receipt_id, session_id, project, receipt, state, attempts, last_error, updated_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?)`);
+    insert.run('rcpt-pend', 'sess-pend', 'demo', receipt, 'pending', 0, null, '2026-12-07T01:00:00Z');
+    insert.run('rcpt-fail', 'sess-fail', 'demo', receipt, 'failed', 2, 'timeout', '2026-12-07T02:00:00Z');
+    insert.run('rcpt-done', 'sess-done', 'demo', receipt, 'done', 1, null, '2026-12-07T03:00:00Z');
+  } finally {
+    db.close();
+  }
+
+  const server = createPanelServer(root, { port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  // Default behavior unchanged: returns all states
+  const triageDefault = await apiJson(url, token, '/api/v1/triage');
+  assert.equal(triageDefault.status, 200, triageDefault.raw);
+  assert.deepEqual(triageDefault.body.closeoutJobs.map(j => j.session_id), ['sess-pend', 'sess-fail', 'sess-done']);
+
+  // closeoutState=open excludes done
+  const triageOpen = await apiJson(url, token, '/api/v1/triage?closeoutState=open');
+  assert.equal(triageOpen.status, 200, triageOpen.raw);
+  assert.deepEqual(triageOpen.body.closeoutJobs.map(j => j.session_id), ['sess-pend', 'sess-fail']);
+
+  // closeoutState=done returns only completed
+  const triageDone = await apiJson(url, token, '/api/v1/triage?closeoutState=done');
+  assert.equal(triageDone.status, 200, triageDone.raw);
+  assert.deepEqual(triageDone.body.closeoutJobs.map(j => j.session_id), ['sess-done']);
+
+  // Exact single states and explicit all
+  const triageFailed = await apiJson(url, token, '/api/v1/triage?closeoutState=failed');
+  assert.equal(triageFailed.status, 200, triageFailed.raw);
+  assert.deepEqual(triageFailed.body.closeoutJobs.map(j => j.session_id), ['sess-fail']);
+
+  const triageAll = await apiJson(url, token, '/api/v1/triage?closeoutState=all');
+  assert.equal(triageAll.status, 200, triageAll.raw);
+  assert.equal(triageAll.body.closeoutJobs.length, 3);
+
+  // Invalid closeoutState returns 400
+  const triageBad = await apiJson(url, token, '/api/v1/triage?closeoutState=bogus');
+  assert.equal(triageBad.status, 400, triageBad.raw);
+
+  // CLI: evolve kb closeouts preserves default and supports optional --state filter
+  const cliPath = join(process.cwd(), 'dist', 'workflow-cli.js');
+  const runCloseouts = (extraArgs = []) => JSON.parse(execFileSync(
+    process.execPath,
+    [cliPath, 'kb', 'closeouts', '--root', root, ...extraArgs],
+    { encoding: 'utf8' },
+  ));
+
+  assert.deepEqual(runCloseouts().jobs.map(j => j.session_id), ['sess-pend', 'sess-fail', 'sess-done']);
+  assert.deepEqual(runCloseouts(['--state', 'open']).jobs.map(j => j.session_id), ['sess-pend', 'sess-fail']);
+  assert.deepEqual(runCloseouts(['--state', 'done']).jobs.map(j => j.session_id), ['sess-done']);
+  assert.deepEqual(runCloseouts(['--state', 'pending']).jobs.map(j => j.session_id), ['sess-pend']);
+  assert.deepEqual(runCloseouts(['--state', 'all']).jobs.map(j => j.session_id), ['sess-pend', 'sess-fail', 'sess-done']);
+  assert.throws(
+    () => execFileSync(process.execPath, [cliPath, 'kb', 'closeouts', '--root', root, '--state', 'bogus'], { encoding: 'utf8', stdio: 'pipe' }),
+    /Invalid closeout state filter/i,
   );
 });

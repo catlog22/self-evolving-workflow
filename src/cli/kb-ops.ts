@@ -32,7 +32,10 @@ import {
   consolidateMemories, renderConsolidateCompact, type ConsolidationMode,
 } from '../memory-consolidate.js';
 import { createModelClient } from '../upstream/llm.js';
-import { drainNativeCloseouts, hasPendingNativeCloseouts, nativeCloseoutStatus, processNativeCloseout } from '../native-closeout.js';
+import {
+  drainNativeCloseouts, hasPendingNativeCloseouts, matchesCloseoutStateFilter,
+  nativeCloseoutStatus, normalizeCloseoutStateFilter, processNativeCloseout,
+} from '../native-closeout.js';
 import {
   evolveSessionReceipt, readEvolveSessions, readNativeCloseoutJobs, workflowDbPath,
 } from '../runtime/session-queries.js';
@@ -599,9 +602,18 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     return true;
   }
   if (action === 'closeouts') {
-    if (args[0] && values.verbose) { print(readNativeCloseoutJobs(root, args[0])); return true; }
+    const stateOpt = normalizeCloseoutStateFilter(typeof values.state === 'string' ? values.state : undefined);
+    const statusOpt = normalizeCloseoutStateFilter(typeof values.status === 'string' ? values.status : undefined);
+    if (stateOpt && statusOpt && stateOpt !== statusOpt) {
+      throw new InputError(`Conflicting closeout state filters: --state=${stateOpt} vs --status=${statusOpt}`);
+    }
+    const stateFilter = stateOpt ?? statusOpt;
+    if (args[0] && values.verbose) {
+      print(readNativeCloseoutJobs(root, args[0]).filter(job => matchesCloseoutStateFilter(job, stateFilter)));
+      return true;
+    }
     print({
-      jobs: nativeCloseoutStatus(root).filter(job => !args[0] || job.session_id === args[0]),
+      jobs: nativeCloseoutStatus(root, stateFilter).filter(job => !args[0] || job.session_id === args[0]),
       unharvested: findUnharvestedSessions(root).filter(job => !args[0] || job.id === args[0]),
     });
     return true;
