@@ -54,6 +54,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb harvest session|conversation|skill|receipt|scan <id>
                                            Extract review candidates (--project)
   kb candidates show|route|publish <id>     Inspect, route or publish reviewed candidates
+  code backend                             Show the selected CodeGraph SDK and version
   code build|sync                          Build or update the project code graph
   code search <query>                      Find code symbols
   code graph <id> [to-id]                   Follow callers/callees or trace a path (--direction, --depth)
