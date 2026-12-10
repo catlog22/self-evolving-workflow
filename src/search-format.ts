@@ -131,6 +131,7 @@ export interface RawCodeGraphItem {
 export function projectCodeGraphItem(item: RawCodeGraphItem, allIds: readonly string[], idx?: number) {
   const { node } = item;
   return {
+    ...(item.edge === undefined ? {} : { edge: item.edge }),
     ...(idx === undefined ? {} : { idx }),
     node: {
       id: shortenEntityId(node.id, allIds),
@@ -358,6 +359,7 @@ export function renderCodeSearchCompact(payload: {
     const loc = node.filePath ? `${node.filePath}:${node.startLine}-${node.endLine}` : undefined;
     const meta = [node.id, node.kind, loc, node.qualifiedName ?? node.name].filter(Boolean).join(' | ');
     lines.push(`${marker} ${meta}${node.signature ? `\n    ${node.signature}` : ''}`);
+    if (item.edge !== undefined) lines.push(`    edge: ${JSON.stringify(item.edge)}`);
   }
   return lines.join('\n') + '\n';
 }
