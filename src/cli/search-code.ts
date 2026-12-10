@@ -139,7 +139,11 @@ export async function handleCodeCommand(env: KnowledgeCliEnv): Promise<void> {
     const allIds = items.map(item => item.node.id);
     return items.map(item => projectCodeGraphItem(item, allIds));
   };
-  const outputGraphList = (items: RawCodeGraphItem[]) => {
+  const outputGraphList = (items: RawCodeGraphItem[] | null) => {
+    if (items === null) {
+      if (format === 'compact') { process.stdout.write('(no path)\n'); return; }
+      return print(null);
+    }
     const formatted = formatGraphList(items);
     if (format === 'compact') {
       process.stdout.write(renderCodeSearchCompact({ results: formatted as Array<Record<string, unknown>> }));
