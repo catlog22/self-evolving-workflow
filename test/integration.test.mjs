@@ -357,6 +357,23 @@ test('legacy Wiki migration is previewable, idempotent, and preserves constraint
   assert.ok((await cliJson(root, ...args, '--apply')).entries.every(row => row.existing));
 });
 
+test('legacy learning templates are excluded without discarding real lessons', async t => {
+  const legacy = await temp(t);
+  const root = await temp(t);
+  const specs = join(legacy, '.workflow', 'specs');
+  await mkdir(specs, { recursive: true });
+  for (const command of ['maestro-spec', 'spec-add']) {
+    const seed = `# Learnings\r\n\r\nAdd entries with: \`/${command} learning <description>\`\r\n\r\n## Entries\r\n`;
+    await writeFile(join(specs, 'learnings.md'), seed);
+    assert.equal((await cliJson(root, 'kb', 'import', legacy)).entries.length, 0);
+    await writeFile(join(specs, 'learnings.md'), seed + '\nKeep asynchronous callbacks on the main thread.\n');
+    assert.equal((await cliJson(root, 'kb', 'import', legacy)).entries.length, 1);
+    await writeFile(join(specs, 'learnings.md'), seed + '\n<spec-entry title="Thread boundary">Keep UI updates on the main thread.</spec-entry>\n');
+    const preview = await cliJson(root, 'kb', 'import', legacy);
+    assert.equal(preview.entries.length, 1);
+  }
+});
+
 test('legacy Knowhow migration resolves Maestro lifecycle IDs and multiple predecessors', async t => {
   const legacy = await temp(t);
   const root = await temp(t);
