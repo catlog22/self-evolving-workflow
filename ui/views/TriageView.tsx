@@ -48,7 +48,7 @@ export function TriageView({
   const [publishTitle, setPublishTitle] = useState('');
   const [publishEntry, setPublishEntry] = useState('');
   const [routeSkill, setRouteSkill] = useState('');
-  const [dismissReason, setDismissReason] = useState('');
+  const [dismissReasons, setDismissReasons] = useState<Record<string, string>>({});
 
   const load = async (clearFeedback = false) => {
     setLoading(true);
@@ -363,6 +363,9 @@ export function TriageView({
         {selectedCandidate && selectedHarvest && (() => {
           const candRouteState = selectedCandidate.route_state as { route?: string; status?: string; reason?: string } | undefined;
           const candDismissed = candRouteState?.status === 'dismissed';
+          const candDismissible = !candRouteState || candRouteState.status === 'rolled_back';
+          const candDraftKey = `${workspace ?? ''}:${selectedHarvest.closeoutId}:${String(selectedCandidate.id ?? '')}`;
+          const currentDismissReason = dismissReasons[candDraftKey] ?? '';
           return (
           <>
             <AccessionStrip
@@ -420,15 +423,18 @@ export function TriageView({
                       onInput={e => setRouteSkill((e.target as HTMLInputElement).value)}
                     />
                   </div>
-                  {!candDismissed && (
+                  {candDismissible && (
                     <div class="field-group">
                       <label class="field-label" for="dismiss-reason">忽略原因 Reason (可选)</label>
                       <input
                         id="dismiss-reason"
                         class="text-input"
                         placeholder="例如：已被现有条目覆盖 / 重复 / 一次性过程噪音"
-                        value={dismissReason}
-                        onInput={e => setDismissReason((e.target as HTMLInputElement).value)}
+                        value={currentDismissReason}
+                        onInput={e => {
+                          const nextVal = (e.target as HTMLInputElement).value;
+                          setDismissReasons(prev => ({ ...prev, [candDraftKey]: nextVal }));
+                        }}
                       />
                     </div>
                   )}
@@ -456,22 +462,28 @@ export function TriageView({
                   </button>
                 ) : (
                   <>
-                    <button
-                      type="button"
-                      class="btn"
-                      disabled={busy}
-                      onClick={() => void runMutation(async () => {
-                        const res = await bridge.dismissCandidates({
-                          closeoutId: selectedHarvest.closeoutId,
-                          candidateId: String(selectedCandidate.id ?? ''),
-                          reason: dismissReason.trim() || undefined,
-                        }, workspace);
-                        setDismissReason('');
-                        return `已忽略 ${res.dismissed} 条候选`;
-                      })}
-                    >
-                      忽略候选 (Dismiss)
-                    </button>
+                    {candDismissible && (
+                      <button
+                        type="button"
+                        class="btn"
+                        disabled={busy}
+                        onClick={() => void runMutation(async () => {
+                          const res = await bridge.dismissCandidates({
+                            closeoutId: selectedHarvest.closeoutId,
+                            candidateId: String(selectedCandidate.id ?? ''),
+                            reason: currentDismissReason.trim() || undefined,
+                          }, workspace);
+                          setDismissReasons(prev => {
+                            const next = { ...prev };
+                            delete next[candDraftKey];
+                            return next;
+                          });
+                          return `已忽略 ${res.dismissed} 条候选`;
+                        })}
+                      >
+                        忽略候选 (Dismiss)
+                      </button>
+                    )}
                     <button
                       type="button"
                       class="btn"

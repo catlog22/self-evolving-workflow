@@ -696,36 +696,48 @@ export function recordCandidateRoute(wiki: Wiki, input: {
 }): CandidateRouteState {
   const route = parseCandidateRoute(input.route);
   const status = parseCandidateRouteStatus(input.status);
+  if (route === 'dismissed' && status !== 'dismissed') {
+    throw new InputError('Candidate route "dismissed" requires status "dismissed"');
+  }
   const reason = normalizeOptionalReason(input.reason);
   const path = ledgerPath(wiki);
   mkdirSync(dirname(path), { recursive: true });
   const db = openDb(path);
   try {
-    ensureCandidateRoutesTable(db);
     const updatedAt = new Date().toISOString();
-    db.prepare(`
-      INSERT INTO candidate_routes (
-        closeout_id, candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      ON CONFLICT(closeout_id, candidate_id) DO UPDATE SET
-        route = excluded.route,
-        status = excluded.status,
-        skill_id = COALESCE(excluded.skill_id, candidate_routes.skill_id),
-        design_task_id = COALESCE(excluded.design_task_id, candidate_routes.design_task_id),
-        design_receipt_id = COALESCE(excluded.design_receipt_id, candidate_routes.design_receipt_id),
-        reason = excluded.reason,
-        updated_at = excluded.updated_at
-    `).run(
-      input.closeoutId,
-      input.candidateId,
-      route,
-      status,
-      input.skillId ?? null,
-      input.designTaskId ?? null,
-      input.designReceiptId ?? null,
-      reason ?? null,
-      updatedAt,
-    );
+    transaction(db, () => {
+      ensureCandidateRoutesTable(db);
+      if (status === 'dismissed') {
+        const existing = db.prepare('SELECT status FROM candidate_routes WHERE closeout_id = ? AND candidate_id = ?')
+          .get(input.closeoutId, input.candidateId) as { status: string } | undefined;
+        if (existing && existing.status !== 'rolled_back' && existing.status !== 'dismissed') {
+          throw new InputError(`Cannot dismiss candidate with status "${existing.status}"`);
+        }
+      }
+      db.prepare(`
+        INSERT INTO candidate_routes (
+          closeout_id, candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(closeout_id, candidate_id) DO UPDATE SET
+          route = excluded.route,
+          status = excluded.status,
+          skill_id = COALESCE(excluded.skill_id, candidate_routes.skill_id),
+          design_task_id = COALESCE(excluded.design_task_id, candidate_routes.design_task_id),
+          design_receipt_id = COALESCE(excluded.design_receipt_id, candidate_routes.design_receipt_id),
+          reason = excluded.reason,
+          updated_at = excluded.updated_at
+      `).run(
+        input.closeoutId,
+        input.candidateId,
+        route,
+        status,
+        input.skillId ?? null,
+        input.designTaskId ?? null,
+        input.designReceiptId ?? null,
+        reason ?? null,
+        updatedAt,
+      );
+    });
     return {
       route,
       status,
@@ -810,18 +822,14 @@ export function dismissCandidates(wiki: Wiki, input: {
     const updatedAt = new Date().toISOString();
     const dismissedIds = transaction(db, () => {
       ensureCandidateRoutesTable(db);
-      let targets = candidateIds;
-      if (all) {
-        const existing = db.prepare('SELECT candidate_id, status FROM candidate_routes WHERE closeout_id = ?')
-          .all(closeoutId) as Array<{ candidate_id: string; status: string }>;
-        const statusById = new Map(existing.map(item => [item.candidate_id, item.status]));
-        targets = candidates
-          .map(item => item.id)
-          .filter(id => {
-            const st = statusById.get(id);
-            return !st || st === 'rolled_back';
-          });
-      }
+      const existing = db.prepare('SELECT candidate_id, status FROM candidate_routes WHERE closeout_id = ?')
+        .all(closeoutId) as Array<{ candidate_id: string; status: string }>;
+      const statusById = new Map(existing.map(item => [item.candidate_id, item.status]));
+      const sourceIds = all ? candidates.map(item => item.id) : candidateIds;
+      const targets = sourceIds.filter(id => {
+        const st = statusById.get(id);
+        return !st || st === 'rolled_back';
+      });
       const stmt = db.prepare(`
         INSERT INTO candidate_routes (
           closeout_id, candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at

@@ -914,14 +914,71 @@ test('candidates dismiss/restore, route --status, publish auto-route, and legacy
   assert.equal(byIdRestored[cand3], undefined);
   assert.equal(byIdRestored[cand4].status, 'routed');
 
-  // 7. HTTP batch dismiss via candidateIds + validation guards
-  const httpBatch = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+  // 7. Explicit dismiss preserves applied/routed candidates, allows rolled_back, and returns only changed IDs
+  const protectedDismiss = await apiJson(url, token, '/api/v1/candidates/dismiss', {
     method: 'POST',
-    body: JSON.stringify({ closeoutId, candidateIds: [cand2, cand3], reason: 'noise' }),
+    body: JSON.stringify({ closeoutId, candidateIds: [cand1, cand4], reason: 'should not overwrite' }),
   });
-  assert.equal(httpBatch.status, 200, httpBatch.raw);
-  assert.equal(httpBatch.body.dismissed, 2);
+  assert.equal(protectedDismiss.status, 200, protectedDismiss.raw);
+  assert.equal(protectedDismiss.body.dismissed, 0);
+  assert.deepEqual(protectedDismiss.body.candidate_ids, []);
 
+  // Mixed batch dismisses only eligible pending candidate (cand2), preserving applied (cand1) and routed (cand4)
+  const mixedBatch = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateIds: [cand1, cand2, cand4], reason: 'noise' }),
+  });
+  assert.equal(mixedBatch.status, 200, mixedBatch.raw);
+  assert.equal(mixedBatch.body.dismissed, 1);
+  assert.deepEqual(mixedBatch.body.candidate_ids, [cand2]);
+
+  // Repeating dismiss on already-dismissed candidate returns 0 changed IDs
+  const repeatDismiss = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateIds: [cand2], reason: 'duplicate' }),
+  });
+  assert.equal(repeatDismiss.status, 200, repeatDismiss.raw);
+  assert.equal(repeatDismiss.body.dismissed, 0);
+
+  // Rolled-back candidate remains dismissible
+  const rolledBack = await apiJson(url, token, '/api/v1/candidates/route', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand3, route: 'wiki', status: 'rolled_back' }),
+  });
+  assert.equal(rolledBack.status, 200, rolledBack.raw);
+  const dismissRolledBack = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateIds: [cand3], reason: 'rolled back then dismissed' }),
+  });
+  assert.equal(dismissRolledBack.status, 200, dismissRolledBack.raw);
+  assert.equal(dismissRolledBack.body.dismissed, 1);
+  assert.deepEqual(dismissRolledBack.body.candidate_ids, [cand3]);
+
+  // route='dismissed' with non-dismissed status must be rejected, and route --status dismissed cannot overwrite applied/routed
+  const mismatchedDismissRoute = await apiJson(url, token, '/api/v1/candidates/route', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand2, route: 'dismissed' }),
+  });
+  assert.equal(mismatchedDismissRoute.status, 400);
+
+  const overwriteAppliedRoute = await apiJson(url, token, '/api/v1/candidates/route', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand1, route: 'dismissed', status: 'dismissed' }),
+  });
+  assert.equal(overwriteAppliedRoute.status, 400);
+
+  assert.throws(
+    () => runCli(['kb', 'candidates', 'route', closeoutId, cand4, '--status', 'dismissed', '--reason', 'bypass attempt']),
+    /Cannot dismiss candidate with status "routed"/,
+  );
+
+  // Verify applied (cand1) and routed (cand4) remain intact after all attempts
+  const afterGuards = await apiJson(url, token, '/api/v1/triage');
+  const byIdGuarded = Object.fromEntries(afterGuards.body.harvests[0].candidates.map(c => [c.id, c.route_state]));
+  assert.equal(byIdGuarded[cand1].status, 'applied');
+  assert.equal(byIdGuarded[cand4].status, 'routed');
+
+  // 8. Validation guards
   const badMember = await apiJson(url, token, '/api/v1/candidates/dismiss', {
     method: 'POST',
     body: JSON.stringify({ closeoutId, candidateIds: [unknownCand] }),
