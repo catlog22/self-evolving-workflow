@@ -194,6 +194,16 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+function asOptionalHookJobId(body: Record<string, unknown>): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body, 'id') || body.id === undefined) {
+    return undefined;
+  }
+  if (typeof body.id !== 'string' || !body.id.trim()) {
+    throw new InputError('Expected an exact hook job ID');
+  }
+  return body.id.trim();
+}
+
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === 'string');
@@ -371,9 +381,9 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
     ['/api/v1/workspaces/select', body => ({ current: services.manager.selectWorkspace(asString(body.root) ?? '') })],
     ['/api/v1/reminders/ack', (body, _url, ws) => services.triage.ackReminder(asString(body.id), ws)],
     ['/api/v1/hook-jobs/retry', (body, _url, ws) => services.triage.retryHookJobs(asString(body.id), ws)],
-    ['/api/v1/hook-jobs/dismiss', (body, _url, ws) => services.triage.dismissHookJobs(asString(body.id), ws)],
+    ['/api/v1/hook-jobs/dismiss', (body, _url, ws) => services.triage.dismissHookJobs(asOptionalHookJobId(body), ws)],
     ['/api/v1/hook-jobs/restore', (body, _url, ws) => services.triage.restoreHookJobs(
-      asString(body.id),
+      asOptionalHookJobId(body),
       ws,
       { startWorker: body.run !== false },
     )],

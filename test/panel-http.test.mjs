@@ -884,6 +884,24 @@ test('POST /api/v1/hook-jobs/dismiss and /restore manage dismissed state and bac
   assert.equal(restoredPending?.state, 'pending');
   assert.equal(restoredPending?.dismissed_at, undefined);
 
+  // Invalid IDs (malformed string, number, null, empty/whitespace string) return 400 and never trigger bulk operations
+  for (const invalidId of ['invalid-id', 123, null, '', '   ']) {
+    const badDismiss = await apiJson(url, token, '/api/v1/hook-jobs/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ id: invalidId }),
+    });
+    assert.equal(badDismiss.status, 400, `dismiss should reject id=${JSON.stringify(invalidId)}`);
+
+    const badRestore = await apiJson(url, token, '/api/v1/hook-jobs/restore', {
+      method: 'POST',
+      body: JSON.stringify({ id: invalidId }),
+    });
+    assert.equal(badRestore.status, 400, `restore should reject id=${JSON.stringify(invalidId)}`);
+  }
+  const afterInvalid = new Map(readMemoryHookJobs(root).map(j => [j.id, j]));
+  assert.equal(afterInvalid.get(failedId)?.state, 'pending', 'invalid dismiss ID must not bulk-dismiss pending jobs');
+  assert.equal(afterInvalid.get(pendingId)?.state, 'dismissed', 'invalid restore ID must not bulk-restore dismissed jobs');
+
   // Restore remaining dismissed job with worker draining to done
   const restoreRun = await apiJson(url, token, '/api/v1/hook-jobs/restore', {
     method: 'POST',
@@ -904,11 +922,4 @@ test('POST /api/v1/hook-jobs/dismiss and /restore manage dismissed state and bac
   }
   assert.ok(settled, 'Restored hook job stayed pending instead of being drained by background worker');
   assert.equal(settled.state, 'done', settled.last_error);
-
-  // Invalid ID returns 400
-  const badRes = await apiJson(url, token, '/api/v1/hook-jobs/dismiss', {
-    method: 'POST',
-    body: JSON.stringify({ id: 'invalid-id' }),
-  });
-  assert.equal(badRes.status, 400);
 });
