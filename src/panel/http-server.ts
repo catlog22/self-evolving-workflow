@@ -24,6 +24,7 @@ export const PANEL_API_VERSION = 1;
 export const PANEL_TOKEN_ENV = 'EVOLVE_PANEL_TOKEN';
 export const PANEL_API_CAPABILITIES = [
   'triage',
+  'hook-jobs-dismiss',
   'kb',
   'kb-tiers',
   'kb-consolidate',
@@ -191,6 +192,16 @@ function qBool(url: URL, key: string): boolean | undefined {
 
 function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
+}
+
+function asOptionalHookJobId(body: Record<string, unknown>): string | undefined {
+  if (!Object.prototype.hasOwnProperty.call(body, 'id') || body.id === undefined) {
+    return undefined;
+  }
+  if (typeof body.id !== 'string' || !body.id.trim()) {
+    throw new InputError('Expected an exact hook job ID');
+  }
+  return body.id.trim();
 }
 
 function asStringArray(value: unknown): string[] | undefined {
@@ -370,6 +381,12 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
     ['/api/v1/workspaces/select', body => ({ current: services.manager.selectWorkspace(asString(body.root) ?? '') })],
     ['/api/v1/reminders/ack', (body, _url, ws) => services.triage.ackReminder(asString(body.id), ws)],
     ['/api/v1/hook-jobs/retry', (body, _url, ws) => services.triage.retryHookJobs(asString(body.id), ws)],
+    ['/api/v1/hook-jobs/dismiss', (body, _url, ws) => services.triage.dismissHookJobs(asOptionalHookJobId(body), ws)],
+    ['/api/v1/hook-jobs/restore', (body, _url, ws) => services.triage.restoreHookJobs(
+      asOptionalHookJobId(body),
+      ws,
+      { startWorker: body.run !== false },
+    )],
     ['/api/v1/candidates/publish', (body, _url, ws) => services.triage.publishCandidate({
       closeoutId: asString(body.closeoutId) ?? '',
       candidateId: asString(body.candidateId) ?? '',

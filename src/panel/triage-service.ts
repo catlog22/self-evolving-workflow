@@ -21,7 +21,9 @@ import {
   type MemoryConfigScope,
 } from '../memory-config.js';
 import {
+  dismissMemoryHookJobs,
   readMemoryHookJobs,
+  restoreMemoryHookJobs,
   retryMemoryHookJobs,
   startMemoryHookWorker,
 } from '../memory-hook-jobs.js';
@@ -232,6 +234,21 @@ export class PanelTriageService {
     return { retried };
   }
 
+  async dismissHookJobs(id?: string, workspace?: string) {
+    const root = this.manager.resolveWorkspace(workspace);
+    const dismissed = await dismissMemoryHookJobs(root, id);
+    return { dismissed };
+  }
+
+  async restoreHookJobs(id?: string, workspace?: string, options?: { startWorker?: boolean }) {
+    const root = this.manager.resolveWorkspace(workspace);
+    const restored = await restoreMemoryHookJobs(root, id);
+    if (restored > 0 && options?.startWorker !== false) {
+      await startMemoryHookWorker(root);
+    }
+    return { restored };
+  }
+
   publishCandidate(
     input: { closeoutId: string; candidateId: string; title: string; entry?: string; scope?: 'project' | 'global' },
     workspace?: string,
@@ -322,6 +339,7 @@ export class PanelTriageService {
         openReminders: reminders.length,
         pendingHookJobs: hookJobs.filter(job => job.state === 'pending' || job.state === 'running').length,
         failedHookJobs: hookJobs.filter(job => job.state === 'failed').length,
+        dismissedHookJobs: hookJobs.filter(job => job.state === 'dismissed').length,
         unharvestedSessions: findUnharvestedSessions(root).length,
         pendingCloseouts: closeouts.filter(job => job.state === 'pending' || job.state === 'failed').length,
       },

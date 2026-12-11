@@ -249,6 +249,18 @@ export class PanelBridge {
       : this.mcpCall<{ retried: number }>('evolve_app_hook_retry', { id, workspace });
   }
 
+  dismissHookJobs(id?: string, workspace?: string) {
+    return this.mode === 'http'
+      ? this.httpPost<{ dismissed: number }>('/hook-jobs/dismiss', { id, workspace })
+      : this.mcpCall<{ dismissed: number }>('evolve_app_hook_dismiss', { id, workspace });
+  }
+
+  restoreHookJobs(id?: string, workspace?: string, run = true) {
+    return this.mode === 'http'
+      ? this.httpPost<{ restored: number }>('/hook-jobs/restore', { id, run, workspace })
+      : this.mcpCall<{ restored: number }>('evolve_app_hook_restore', { id, run, workspace });
+  }
+
   publishCandidate(input: { closeoutId: string; candidateId: string; title: string; entry?: string; scope?: 'project' | 'global' }, workspace?: string) {
     return this.mode === 'http'
       ? this.httpPost<{ id: string; replayed: boolean }>('/candidates/publish', { ...input, workspace })

@@ -307,6 +307,17 @@ export function createEvolveMcpServer(options: McpAppServerOptions = {}): Evolve
     workspace: z.string().optional(),
   }, args => services.triage.retryHookJobs(args.id, args.workspace));
 
+  registerAppOnly('evolve_app_hook_dismiss', 'Dismiss pending or failed hook jobs', {
+    id: z.string().optional(),
+    workspace: z.string().optional(),
+  }, args => services.triage.dismissHookJobs(args.id, args.workspace));
+
+  registerAppOnly('evolve_app_hook_restore', 'Restore dismissed hook jobs and re-queue them', {
+    id: z.string().optional(),
+    run: z.boolean().optional(),
+    workspace: z.string().optional(),
+  }, args => services.triage.restoreHookJobs(args.id, args.workspace, { startWorker: args.run !== false }));
+
   registerAppOnly('evolve_app_candidate_publish', 'Publish closeout candidate as reference', {
     closeoutId: z.string(),
     candidateId: z.string(),

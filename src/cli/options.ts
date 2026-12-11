@@ -41,7 +41,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb sync                                  Extract saved host conversations (--host codex|claude|agy|all)
   kb extract <messages.json>               Extract episodic records (--session, --mode chat|code)
   kb reminders [ack [id]]                   List or acknowledge knowledge/evolution reminders
-  kb hook-jobs [retry [id]]                 Inspect background extraction jobs or retry failures
+  kb hook-jobs [retry|dismiss|restore [id]] Inspect, retry, dismiss or restore background extraction jobs
   kb hook-worker                          Drain queued hook events without host stdin
   kb closeouts                            Inspect durable Session closeout jobs (--state open|pending|running|failed|done|all)
   kb doctor                               Inspect hooks, model configuration and knowledge backlog (--llm probes the model)

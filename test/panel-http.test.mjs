@@ -780,3 +780,146 @@ test('POST /api/v1/hook-jobs/retry re-queues failed hook jobs and starts the bac
   assert.equal(noopRes.status, 200);
   assert.equal(noopRes.body.retried, 0);
 });
+
+test('POST /api/v1/hook-jobs/dismiss and /restore manage dismissed state and backlog counts', async t => {
+  const { createServer } = await import('node:http');
+  const { createHash } = await import('node:crypto');
+  const { readMemoryHookJobs, memoryHookJobsPath } = await import('../dist/memory-hook-jobs.js');
+
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+
+  const mockLlm = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ choices: [{ message: { content: '[]' } }] }));
+    });
+  });
+  await new Promise(resolve => mockLlm.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => mockLlm.close(resolve)));
+  const llmPort = mockLlm.address().port;
+
+  const transcriptPath = join(root, 'dismiss-restore.jsonl');
+  writeFileSync(
+    transcriptPath,
+    JSON.stringify({
+      timestamp: '2026-12-11T00:00:00Z',
+      type: 'response_item',
+      payload: { type: 'message', role: 'user', content: [{ type: 'input_text', text: 'Dismiss and restore test' }] },
+    }) + '\n',
+    'utf8',
+  );
+
+  mkdirSync(join(root, '.evolve'), { recursive: true });
+  writeFileSync(join(root, '.evolve', 'config.json'), JSON.stringify({
+    baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+    model: 'mock-model',
+    timeoutMs: 5000,
+  }) + '\n', 'utf8');
+
+  const jobsDir = memoryHookJobsPath(root);
+  mkdirSync(jobsDir, { recursive: true });
+  const makeJob = (session, state, lastError) => {
+    const id = createHash('sha256').update(JSON.stringify([root, 'codex', session])).digest('hex');
+    writeFileSync(join(jobsDir, `${id}.json`), JSON.stringify({
+      schema_version: 'memory-hook-job/1.0',
+      id,
+      root,
+      host: 'codex',
+      session,
+      transcript_path: transcriptPath,
+      event: { session_id: session, transcript_path: transcriptPath },
+      fingerprint: '1'.repeat(64),
+      generation: 1,
+      state,
+      attempts: 2,
+      created_at: '2026-12-11T00:00:00.000Z',
+      updated_at: '2026-12-11T00:00:00.000Z',
+      ...(lastError ? { last_error: lastError } : {}),
+    }), 'utf8');
+    return id;
+  };
+
+  const pendingId = makeJob('panel-pending', 'pending', 'Missing LLM base URL');
+  const failedId = makeJob('panel-failed', 'failed', 'Timeout');
+  const doneId = makeJob('panel-done', 'done');
+
+  const server = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  // Health advertises hook-jobs-dismiss capability
+  const healthRes = await apiJson(url, token, '/api/v1/health');
+  assert.equal(healthRes.status, 200);
+  assert.ok(healthRes.body.capabilities.includes('hook-jobs-dismiss'));
+
+  // Dismiss all non-done jobs (pending + failed), leaving done untouched
+  const dismissAllRes = await apiJson(url, token, '/api/v1/hook-jobs/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  assert.equal(dismissAllRes.status, 200);
+  assert.equal(dismissAllRes.body.dismissed, 2);
+
+  const afterDismiss = new Map(readMemoryHookJobs(root).map(j => [j.id, j]));
+  assert.equal(afterDismiss.get(pendingId)?.state, 'dismissed');
+  assert.equal(afterDismiss.get(failedId)?.state, 'dismissed');
+  assert.equal(afterDismiss.get(doneId)?.state, 'done');
+
+  const doctorRes = await apiJson(url, token, '/api/v1/doctor');
+  assert.equal(doctorRes.status, 200);
+  assert.equal(doctorRes.body.backlog.pendingHookJobs, 0);
+  assert.equal(doctorRes.body.backlog.failedHookJobs, 0);
+  assert.equal(doctorRes.body.backlog.dismissedHookJobs, 2);
+
+  // Restore one job without starting worker (run: false)
+  const restoreNoRun = await apiJson(url, token, '/api/v1/hook-jobs/restore', {
+    method: 'POST',
+    body: JSON.stringify({ id: failedId, run: false }),
+  });
+  assert.equal(restoreNoRun.status, 200);
+  assert.equal(restoreNoRun.body.restored, 1);
+  const restoredPending = readMemoryHookJobs(root).find(j => j.id === failedId);
+  assert.equal(restoredPending?.state, 'pending');
+  assert.equal(restoredPending?.dismissed_at, undefined);
+
+  // Invalid IDs (malformed string, number, null, empty/whitespace string) return 400 and never trigger bulk operations
+  for (const invalidId of ['invalid-id', 123, null, '', '   ']) {
+    const badDismiss = await apiJson(url, token, '/api/v1/hook-jobs/dismiss', {
+      method: 'POST',
+      body: JSON.stringify({ id: invalidId }),
+    });
+    assert.equal(badDismiss.status, 400, `dismiss should reject id=${JSON.stringify(invalidId)}`);
+
+    const badRestore = await apiJson(url, token, '/api/v1/hook-jobs/restore', {
+      method: 'POST',
+      body: JSON.stringify({ id: invalidId }),
+    });
+    assert.equal(badRestore.status, 400, `restore should reject id=${JSON.stringify(invalidId)}`);
+  }
+  const afterInvalid = new Map(readMemoryHookJobs(root).map(j => [j.id, j]));
+  assert.equal(afterInvalid.get(failedId)?.state, 'pending', 'invalid dismiss ID must not bulk-dismiss pending jobs');
+  assert.equal(afterInvalid.get(pendingId)?.state, 'dismissed', 'invalid restore ID must not bulk-restore dismissed jobs');
+
+  // Restore remaining dismissed job with worker draining to done
+  const restoreRun = await apiJson(url, token, '/api/v1/hook-jobs/restore', {
+    method: 'POST',
+    body: JSON.stringify({ id: pendingId }),
+  });
+  assert.equal(restoreRun.status, 200);
+  assert.equal(restoreRun.body.restored, 1);
+
+  const deadline = Date.now() + 15_000;
+  let settled;
+  while (Date.now() < deadline) {
+    const job = readMemoryHookJobs(root).find(j => j.id === pendingId);
+    if (job && (job.state === 'done' || (job.state === 'failed' && job.attempts > 2))) {
+      settled = job;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(settled, 'Restored hook job stayed pending instead of being drained by background worker');
+  assert.equal(settled.state, 'done', settled.last_error);
+});
