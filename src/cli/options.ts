@@ -53,7 +53,8 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb conversation <id>                     Read a conversation page (--host, --page, --limit)
   kb harvest session|conversation|skill|receipt|scan <id>
                                            Extract review candidates (--project)
-  kb candidates show|route|publish <id>     Inspect, route or publish reviewed candidates
+  kb candidates show|route|publish|dismiss|restore <id>
+                                           Inspect, route, publish, dismiss or restore reviewed candidates
   code build|sync                          Build or update the project code graph
   code search <query>                      Find code symbols
   code graph <id> [to-id]                   Follow callers/callees or trace a path (--direction, --depth)
@@ -228,6 +229,7 @@ export const knowledgeOptions = {
   role: { type: 'string' },
   source: { type: 'string' },
   llm: { type: 'boolean' },
+  all: { type: 'boolean' },
   'all-projects': { type: 'boolean' },
   anchor: { type: 'string' },
   context: { type: 'string' },

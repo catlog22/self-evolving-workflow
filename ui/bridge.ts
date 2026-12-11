@@ -258,14 +258,40 @@ export class PanelBridge {
   routeCandidate(input: {
     closeoutId: string;
     candidateId: string;
-    route: 'wiki' | 'skill-addition' | 'skill-design' | 'deterministic-check';
-    status: 'routed' | 'applied' | 'rolled_back';
+    route: 'wiki' | 'skill-addition' | 'skill-design' | 'deterministic-check' | 'dismissed';
+    status: 'routed' | 'applied' | 'rolled_back' | 'dismissed';
     skillId?: string;
+    reason?: string;
     scope?: 'project' | 'global';
   }, workspace?: string) {
     return this.mode === 'http'
       ? this.httpPost('/candidates/route', { ...input, workspace })
       : this.mcpCall('evolve_app_candidate_route', { ...input, workspace });
+  }
+
+  dismissCandidates(input: {
+    closeoutId: string;
+    candidateId?: string;
+    candidateIds?: string[];
+    all?: boolean;
+    reason?: string;
+    scope?: 'project' | 'global';
+  }, workspace?: string) {
+    return this.mode === 'http'
+      ? this.httpPost<{ closeout_id: string; dismissed: number; candidate_ids: string[]; route: 'dismissed'; status: 'dismissed'; reason?: string; updated_at: string }>('/candidates/dismiss', { ...input, workspace })
+      : this.mcpCall<{ closeout_id: string; dismissed: number; candidate_ids: string[]; route: 'dismissed'; status: 'dismissed'; reason?: string; updated_at: string }>('evolve_app_candidate_dismiss', { ...input, workspace });
+  }
+
+  restoreCandidates(input: {
+    closeoutId: string;
+    candidateId?: string;
+    candidateIds?: string[];
+    all?: boolean;
+    scope?: 'project' | 'global';
+  }, workspace?: string) {
+    return this.mode === 'http'
+      ? this.httpPost<{ closeout_id: string; restored: number; candidate_ids: string[] }>('/candidates/restore', { ...input, workspace })
+      : this.mcpCall<{ closeout_id: string; restored: number; candidate_ids: string[] }>('evolve_app_candidate_restore', { ...input, workspace });
   }
 
   listKb(params: { scope?: KnowledgeScope; kind?: KnowledgeKind; status?: KnowledgeStatus | 'all'; limit?: number; page?: number }, workspace?: string) {

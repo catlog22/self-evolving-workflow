@@ -647,6 +647,12 @@ html, body {
   color: var(--accent-ink);
 }
 
+.tag-muted {
+  background: var(--bg-queue);
+  border-color: var(--border);
+  color: var(--ink-muted);
+}
+
 .tag-void,
 .archival-stamp {
   background: var(--void-bg);

@@ -7,9 +7,11 @@ import {
   requireText,
 } from '../common.js';
 import {
+  dismissCandidates as dismissCloseoutCandidates,
   publishReference,
   readCloseoutCandidate,
   recordCandidateRoute,
+  restoreCandidates as restoreCloseoutCandidates,
   type CandidateRouteState,
 } from '../closeout.js';
 import { lintKnowledge } from '../knowledge-lint.js';
@@ -71,15 +73,23 @@ function readRecentHarvests(wikiRoot: string): PanelTriageDto['harvests'] {
     }>;
     const defaultProjectId = nativeCloseoutProject(wikiRoot);
     const hasRoutes = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'candidate_routes' AND type = 'table'").get());
+    const hasReason = hasRoutes && new Set(
+      (db.prepare('PRAGMA table_info(candidate_routes)').all() as Array<{ name: string }>).map(c => c.name),
+    ).has('reason');
     const routeStmt = hasRoutes
-      ? db.prepare('SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at FROM candidate_routes WHERE closeout_id = ?')
+      ? db.prepare(
+        hasReason
+          ? 'SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at FROM candidate_routes WHERE closeout_id = ?'
+          : 'SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at FROM candidate_routes WHERE closeout_id = ?',
+      )
       : undefined;
     return rows.map(row => {
       const candidates = JSON.parse(String(row.candidates)) as Array<Record<string, unknown> & { id?: string }>;
       if (routeStmt) {
         const routes = routeStmt.all(row.id) as Array<{
           candidate_id: string; route: CandidateRouteState['route']; status: CandidateRouteState['status'];
-          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null; updated_at: string;
+          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null;
+          reason?: string | null; updated_at: string;
         }>;
         const byId = new Map(routes.map(item => [item.candidate_id, item]));
         for (const candidate of candidates) {
@@ -91,6 +101,7 @@ function readRecentHarvests(wikiRoot: string): PanelTriageDto['harvests'] {
               ...(state.skill_id ? { skill_id: state.skill_id } : {}),
               ...(state.design_task_id ? { design_task_id: state.design_task_id } : {}),
               ...(state.design_receipt_id ? { design_receipt_id: state.design_receipt_id } : {}),
+              ...(state.reason ? { reason: state.reason } : {}),
               updated_at: state.updated_at,
             };
           }
@@ -261,6 +272,7 @@ export class PanelTriageService {
       skillId?: string;
       designTaskId?: string;
       designReceiptId?: string;
+      reason?: string;
       scope?: 'project' | 'global';
     },
     workspace?: string,
@@ -281,6 +293,65 @@ export class PanelTriageService {
         skillId: input.skillId,
         designTaskId: input.designTaskId,
         designReceiptId: input.designReceiptId,
+        reason: input.reason,
+      });
+    } finally {
+      ctx.close();
+    }
+  }
+
+  dismissCandidates(
+    input: {
+      closeoutId: string;
+      candidateId?: string;
+      candidateIds?: string[];
+      all?: boolean;
+      reason?: string;
+      scope?: 'project' | 'global';
+    },
+    workspace?: string,
+  ) {
+    const scope = input.scope ?? 'project';
+    const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
+    try {
+      const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
+      const ids = [
+        ...(input.candidateId !== undefined ? [input.candidateId] : []),
+        ...(input.candidateIds ?? []),
+      ];
+      return dismissCloseoutCandidates(wiki, {
+        closeoutId: input.closeoutId,
+        candidateIds: ids,
+        all: input.all,
+        reason: input.reason,
+      });
+    } finally {
+      ctx.close();
+    }
+  }
+
+  restoreCandidates(
+    input: {
+      closeoutId: string;
+      candidateId?: string;
+      candidateIds?: string[];
+      all?: boolean;
+      scope?: 'project' | 'global';
+    },
+    workspace?: string,
+  ) {
+    const scope = input.scope ?? 'project';
+    const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
+    try {
+      const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
+      const ids = [
+        ...(input.candidateId !== undefined ? [input.candidateId] : []),
+        ...(input.candidateIds ?? []),
+      ];
+      return restoreCloseoutCandidates(wiki, {
+        closeoutId: input.closeoutId,
+        candidateIds: ids,
+        all: input.all,
       });
     } finally {
       ctx.close();

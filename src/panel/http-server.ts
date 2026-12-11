@@ -24,6 +24,7 @@ export const PANEL_API_VERSION = 1;
 export const PANEL_TOKEN_ENV = 'EVOLVE_PANEL_TOKEN';
 export const PANEL_API_CAPABILITIES = [
   'triage',
+  'candidates-dismiss',
   'kb',
   'kb-tiers',
   'kb-consolidate',
@@ -377,16 +378,68 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
       entry: asString(body.entry),
       scope: body.scope === 'global' ? 'global' : 'project',
     }, ws)],
-    ['/api/v1/candidates/route', (body, _url, ws) => services.triage.routeCandidate({
-      closeoutId: asString(body.closeoutId) ?? '',
-      candidateId: asString(body.candidateId) ?? '',
-      route: (asString(body.route) ?? 'wiki') as CandidateRouteState['route'],
-      status: (asString(body.status) ?? 'routed') as CandidateRouteState['status'],
-      skillId: asString(body.skillId),
-      designTaskId: asString(body.designTaskId),
-      designReceiptId: asString(body.designReceiptId),
-      scope: body.scope === 'global' ? 'global' : 'project',
-    }, ws)],
+    ['/api/v1/candidates/route', (body, _url, ws) => {
+      if (body.reason !== undefined && body.reason !== null && typeof body.reason !== 'string') {
+        throw new InputError('reason must be a string');
+      }
+      return services.triage.routeCandidate({
+        closeoutId: asString(body.closeoutId) ?? '',
+        candidateId: asString(body.candidateId) ?? '',
+        route: (asString(body.route) ?? 'wiki') as CandidateRouteState['route'],
+        status: (asString(body.status) ?? 'routed') as CandidateRouteState['status'],
+        skillId: asString(body.skillId),
+        designTaskId: asString(body.designTaskId),
+        designReceiptId: asString(body.designReceiptId),
+        reason: asString(body.reason),
+        scope: body.scope === 'global' ? 'global' : 'project',
+      }, ws);
+    }],
+    ['/api/v1/candidates/dismiss', (body, _url, ws) => {
+      if (body.candidateId !== undefined && typeof body.candidateId !== 'string') {
+        throw new InputError('candidateId must be a string');
+      }
+      if (body.candidateIds !== undefined && (!Array.isArray(body.candidateIds) || body.candidateIds.some(item => typeof item !== 'string'))) {
+        throw new InputError('candidateIds must be an array of candidate IDs');
+      }
+      if (body.all !== undefined && typeof body.all !== 'boolean') {
+        throw new InputError('all must be a boolean');
+      }
+      if (body.reason !== undefined && body.reason !== null && typeof body.reason !== 'string') {
+        throw new InputError('reason must be a string');
+      }
+      if (body.scope !== undefined && body.scope !== null && body.scope !== '' && body.scope !== 'project' && body.scope !== 'global') {
+        throw new InputError('scope must be project or global');
+      }
+      return services.triage.dismissCandidates({
+        closeoutId: asString(body.closeoutId) ?? '',
+        ...(body.candidateId !== undefined ? { candidateId: body.candidateId } : {}),
+        ...(body.candidateIds !== undefined ? { candidateIds: body.candidateIds as string[] } : {}),
+        all: body.all === true,
+        reason: asString(body.reason),
+        scope: body.scope === 'global' ? 'global' : 'project',
+      }, ws);
+    }],
+    ['/api/v1/candidates/restore', (body, _url, ws) => {
+      if (body.candidateId !== undefined && typeof body.candidateId !== 'string') {
+        throw new InputError('candidateId must be a string');
+      }
+      if (body.candidateIds !== undefined && (!Array.isArray(body.candidateIds) || body.candidateIds.some(item => typeof item !== 'string'))) {
+        throw new InputError('candidateIds must be an array of candidate IDs');
+      }
+      if (body.all !== undefined && typeof body.all !== 'boolean') {
+        throw new InputError('all must be a boolean');
+      }
+      if (body.scope !== undefined && body.scope !== null && body.scope !== '' && body.scope !== 'project' && body.scope !== 'global') {
+        throw new InputError('scope must be project or global');
+      }
+      return services.triage.restoreCandidates({
+        closeoutId: asString(body.closeoutId) ?? '',
+        ...(body.candidateId !== undefined ? { candidateId: body.candidateId } : {}),
+        ...(body.candidateIds !== undefined ? { candidateIds: body.candidateIds as string[] } : {}),
+        all: body.all === true,
+        scope: body.scope === 'global' ? 'global' : 'project',
+      }, ws);
+    }],
     ['/api/v1/kb/episodic', (body, _url, ws) => {
       const { scope: rawScope, ...rest } = body;
       return services.kb.addEpisodic({
