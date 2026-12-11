@@ -10,8 +10,11 @@ import { setTimeout as delay } from 'node:timers/promises';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 import { MemoryStore, defaultMemoryDbPath } from '../dist/memory.js';
-import { enqueueMemoryHook, memoryHookJobsPath, readMemoryHookJobs } from '../dist/memory-hook-jobs.js';
-import { readReminders, recordConversationSignals, remindersPath } from '../dist/memory-reminders.js';
+import {
+  dismissMemoryHookJobs, enqueueMemoryHook, hasPendingMemoryHookJobs,
+  memoryHookJobsPath, readMemoryHookJobs, restoreMemoryHookJobs,
+} from '../dist/memory-hook-jobs.js';
+import { buildSessionStartNotice, readReminders, recordConversationSignals, remindersPath } from '../dist/memory-reminders.js';
 
 const modules = Object.fromEntries(['common', 'memory-hook-jobs', 'memory-reminders'].map(name =>
   [name, new URL(`../dist/${name}.js`, import.meta.url).href]));
@@ -506,4 +509,56 @@ test('resolveStableHookPath collapses virtual stores and version-manager aliases
   const plain = '/workspace/self-evolving-workflow/dist/workflow-cli.js';
   assert.equal(resolveStableHookPath(plain, makeDeps({ [plain]: plain })), plain);
   assert.equal(resolveStableHookPath(plain, makeDeps({})), plain);
+});
+
+test('hook jobs can be dismissed without re-queuing unchanged transcripts and restored later', async t => {
+  const { root, invoke } = await fixture(t);
+  const transcriptA = join(root, 'session-a.jsonl');
+  const transcriptB = join(root, 'session-b.jsonl');
+  await writeFile(transcriptA, message('user', 'First session note'));
+  await writeFile(transcriptB, message('user', 'Second session note'));
+
+  const { job: jobA } = await enqueueMemoryHook(root, 'codex', { session_id: 'sess-a' }, { session: 'sess-a', path: transcriptA });
+  const { job: jobB } = await enqueueMemoryHook(root, 'claude', { session_id: 'sess-b' }, { session: 'sess-b', path: transcriptB });
+  assert.equal(hasPendingMemoryHookJobs(root), true);
+  assert.ok(buildSessionStartNotice(root, 'codex')?.includes('pending or running'));
+
+  // Dismiss single job by ID
+  assert.equal(await dismissMemoryHookJobs(root, jobA.id), 1);
+  let jobs = readMemoryHookJobs(root);
+  const dismissedA = jobs.find(j => j.id === jobA.id);
+  assert.equal(dismissedA?.state, 'dismissed');
+  assert.ok(dismissedA?.dismissed_at);
+  assert.equal(dismissedA?.generation, jobA.generation + 1);
+  assert.equal(jobs.find(j => j.id === jobB.id)?.state, 'pending');
+
+  // Re-enqueuing the same unchanged transcript keeps it dismissed
+  const reEnqueueSame = await enqueueMemoryHook(root, 'codex', { session_id: 'sess-a' }, { session: 'sess-a', path: transcriptA });
+  assert.equal(reEnqueueSame.queued, false);
+  assert.equal(reEnqueueSame.job.state, 'dismissed');
+
+  // Batch dismiss via CLI dismisses remaining pending job B and clears session-start notices
+  const cliDismiss = await invoke(['kb', 'hook-jobs', 'dismiss']);
+  assert.equal(cliDismiss.dismissed, 1);
+  assert.equal(hasPendingMemoryHookJobs(root), false);
+  assert.equal(buildSessionStartNotice(root, 'codex'), undefined);
+
+  // Restore single job via helper moves it back to pending and clears dismissed_at
+  assert.equal(await restoreMemoryHookJobs(root, jobA.id), 1);
+  jobs = readMemoryHookJobs(root);
+  const restoredA = jobs.find(j => j.id === jobA.id);
+  assert.equal(restoredA?.state, 'pending');
+  assert.equal(restoredA?.dismissed_at, undefined);
+  assert.equal(jobs.find(j => j.id === jobB.id)?.state, 'dismissed');
+
+  // Transcript mutation on dismissed job B naturally re-queues it
+  await writeFile(transcriptB, message('user', 'Second session note') + message('user', 'New turn added'));
+  const reEnqueueChanged = await enqueueMemoryHook(root, 'claude', { session_id: 'sess-b' }, { session: 'sess-b', path: transcriptB });
+  assert.equal(reEnqueueChanged.queued, true);
+  assert.equal(reEnqueueChanged.job.state, 'pending');
+  assert.equal(reEnqueueChanged.job.dismissed_at, undefined);
+
+  // Invalid IDs are rejected
+  await assert.rejects(() => dismissMemoryHookJobs(root, 'not-a-sha256'), /exact hook job ID/i);
+  await assert.rejects(() => restoreMemoryHookJobs(root, 'not-a-sha256'), /exact hook job ID/i);
 });

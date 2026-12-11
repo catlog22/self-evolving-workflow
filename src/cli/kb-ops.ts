@@ -24,7 +24,8 @@ import {
 } from '../memory-config.js';
 import { handleMemoryHook, handleSessionStartHook, memoryHookTarget, readHostConversationMessages, readMemoryConversation, syncMemoryHost } from '../memory-history.js';
 import {
-  drainMemoryHookJobs, enqueueMemoryHook, hasPendingMemoryHookJobs, readMemoryHookJobs, retryMemoryHookJobs, startMemoryHookWorker,
+  dismissMemoryHookJobs, drainMemoryHookJobs, enqueueMemoryHook, hasPendingMemoryHookJobs,
+  readMemoryHookJobs, restoreMemoryHookJobs, retryMemoryHookJobs, startMemoryHookWorker,
 } from '../memory-hook-jobs.js';
 import { acknowledgeReminders, findUnharvestedSessions, readReminders } from '../memory-reminders.js';
 import { defaultMemoryDbPath, MemoryStore, type ConversationMessage, type MemoryTier } from '../memory.js';
@@ -312,6 +313,7 @@ async function handleKbDoctor(env: KnowledgeCliEnv): Promise<void> {
       top_ranked_record_updated: latest?.updatedAt ?? null,
       pending_hook_jobs: hookJobs.filter(job => job.state === 'pending' || job.state === 'running').length,
       failed_hook_jobs: hookJobs.filter(job => job.state === 'failed').length,
+      dismissed_hook_jobs: hookJobs.filter(job => job.state === 'dismissed').length,
     },
     closeouts: nativeCloseoutStatus(root),
     unharvested: findUnharvestedSessions(root),
@@ -650,10 +652,20 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     return true;
   }
   if (action === 'hook-jobs') {
-    if (args.length > 2 || (args.length && args[0] !== 'retry')) throw new InputError('Usage: evolve kb hook-jobs [retry [id]]');
-    const retried = args[0] === 'retry' ? await retryMemoryHookJobs(root, args[1]) : undefined;
-    if (retried) await startMemoryHookWorker(root);
-    print({ jobs: readMemoryHookJobs(root).map(({ event, ...job }) => job), ...(retried === undefined ? {} : { retried }) });
+    const sub = args[0];
+    if (args.length > 2 || (sub !== undefined && sub !== 'retry' && sub !== 'dismiss' && sub !== 'restore')) {
+      throw new InputError('Usage: evolve kb hook-jobs [retry|dismiss|restore [id]]');
+    }
+    const retried = sub === 'retry' ? await retryMemoryHookJobs(root, args[1]) : undefined;
+    const dismissed = sub === 'dismiss' ? await dismissMemoryHookJobs(root, args[1]) : undefined;
+    const restored = sub === 'restore' ? await restoreMemoryHookJobs(root, args[1]) : undefined;
+    if (retried || restored) await startMemoryHookWorker(root);
+    print({
+      jobs: readMemoryHookJobs(root).map(({ event, ...job }) => job),
+      ...(retried === undefined ? {} : { retried }),
+      ...(dismissed === undefined ? {} : { dismissed }),
+      ...(restored === undefined ? {} : { restored }),
+    });
     return true;
   }
   if (action === 'hook-worker') {

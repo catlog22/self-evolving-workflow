@@ -166,7 +166,7 @@ export function TriageView({
         target: { kind: 'hookJob', id: job.id },
         group: 'ops',
         tag: `HOOK · ${job.state.toUpperCase()}`,
-        tagClass: job.state === 'failed' ? 'tag-err' : job.state === 'done' ? 'tag-ok' : 'tag-info',
+        tagClass: job.state === 'failed' ? 'tag-err' : job.state === 'done' ? 'tag-ok' : job.state === 'dismissed' ? 'tag-muted' : 'tag-info',
         title: `${job.host} · ${job.session}`,
         meta: `attempts:${job.attempts} · ${job.updated_at}`,
       });
@@ -567,7 +567,7 @@ export function TriageView({
                   <h1>Hook 提取作业 · {selectedHookJob.id}</h1>
                   <div class="folio-sub">Transcript: {selectedHookJob.transcript_path}</div>
                 </div>
-                <span class={`tag ${selectedHookJob.state === 'failed' ? 'tag-err' : 'tag-info'}`}>{selectedHookJob.state.toUpperCase()}</span>
+                <span class={`tag ${selectedHookJob.state === 'failed' ? 'tag-err' : selectedHookJob.state === 'done' ? 'tag-ok' : selectedHookJob.state === 'dismissed' ? 'tag-muted' : 'tag-info'}`}>{selectedHookJob.state.toUpperCase()}</span>
               </div>
               {selectedHookJob.last_error && <NoticeStrip tone="error" message={selectedHookJob.last_error} />}
               <MetaStrip
@@ -582,17 +582,46 @@ export function TriageView({
               <button type="button" class="btn" onClick={() => onNavigateSession(selectedHookJob.session, 'host')}>
                 在会话查看器中打开
               </button>
-              <button
-                type="button"
-                class="btn btn-primary"
-                disabled={busy}
-                onClick={() => void runMutation(async () => {
-                  const res = await bridge.retryHookJobs(selectedHookJob.id, workspace);
-                  return `已重新入队 ${res.retried} 个 Hook 作业`;
-                })}
-              >
-                重试提取作业 (Retry)
-              </button>
+              {selectedHookJob.state === 'dismissed' ? (
+                <button
+                  type="button"
+                  class="btn btn-primary"
+                  disabled={busy}
+                  onClick={() => void runMutation(async () => {
+                    const res = await bridge.restoreHookJobs(selectedHookJob.id, workspace);
+                    return `已找回并重新入队 ${res.restored} 个 Hook 作业`;
+                  })}
+                >
+                  找回并重新入队 (Restore)
+                </button>
+              ) : (
+                <>
+                  {selectedHookJob.state !== 'done' && (
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busy}
+                      onClick={() => void runMutation(async () => {
+                        const res = await bridge.dismissHookJobs(selectedHookJob.id, workspace);
+                        return `已忽略 ${res.dismissed} 个 Hook 作业`;
+                      })}
+                    >
+                      忽略作业 (Dismiss)
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={busy || selectedHookJob.state !== 'failed'}
+                    onClick={() => void runMutation(async () => {
+                      const res = await bridge.retryHookJobs(selectedHookJob.id, workspace);
+                      return `已重新入队 ${res.retried} 个 Hook 作业`;
+                    })}
+                  >
+                    重试提取作业 (Retry)
+                  </button>
+                </>
+              )}
             </div>
           </>
         )}

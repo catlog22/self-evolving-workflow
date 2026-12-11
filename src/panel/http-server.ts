@@ -24,6 +24,7 @@ export const PANEL_API_VERSION = 1;
 export const PANEL_TOKEN_ENV = 'EVOLVE_PANEL_TOKEN';
 export const PANEL_API_CAPABILITIES = [
   'triage',
+  'hook-jobs-dismiss',
   'kb',
   'kb-tiers',
   'kb-consolidate',
@@ -370,6 +371,12 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
     ['/api/v1/workspaces/select', body => ({ current: services.manager.selectWorkspace(asString(body.root) ?? '') })],
     ['/api/v1/reminders/ack', (body, _url, ws) => services.triage.ackReminder(asString(body.id), ws)],
     ['/api/v1/hook-jobs/retry', (body, _url, ws) => services.triage.retryHookJobs(asString(body.id), ws)],
+    ['/api/v1/hook-jobs/dismiss', (body, _url, ws) => services.triage.dismissHookJobs(asString(body.id), ws)],
+    ['/api/v1/hook-jobs/restore', (body, _url, ws) => services.triage.restoreHookJobs(
+      asString(body.id),
+      ws,
+      { startWorker: body.run !== false },
+    )],
     ['/api/v1/candidates/publish', (body, _url, ws) => services.triage.publishCandidate({
       closeoutId: asString(body.closeoutId) ?? '',
       candidateId: asString(body.candidateId) ?? '',
