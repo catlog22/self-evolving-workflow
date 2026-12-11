@@ -48,6 +48,7 @@ export function TriageView({
   const [publishTitle, setPublishTitle] = useState('');
   const [publishEntry, setPublishEntry] = useState('');
   const [routeSkill, setRouteSkill] = useState('');
+  const [dismissReason, setDismissReason] = useState('');
 
   const load = async (clearFeedback = false) => {
     setLoading(true);
@@ -130,12 +131,13 @@ export function TriageView({
       for (const raw of hv.candidates) {
         const cid = String(raw.id ?? '');
         const summary = String(raw.title ?? raw.content ?? cid).slice(0, 64);
-        const routeState = raw.route_state as { route?: string; status?: string } | undefined;
+        const routeState = raw.route_state as { route?: string; status?: string; reason?: string } | undefined;
+        const isDismissed = routeState?.status === 'dismissed';
         queueItems.push({
           target: { kind: 'candidate', id: cid, closeoutId: hv.closeoutId },
           group: 'harvests',
-          tag: routeState ? `${routeState.route}:${routeState.status}` : String(raw.candidate_kind ?? 'candidate'),
-          tagClass: routeState?.status === 'applied' ? 'tag-ok' : 'tag-info',
+          tag: isDismissed ? 'DISMISSED' : routeState ? `${routeState.route}:${routeState.status}` : String(raw.candidate_kind ?? 'candidate'),
+          tagClass: isDismissed ? 'tag-muted' : routeState?.status === 'applied' ? 'tag-ok' : 'tag-info',
           title: summary,
           meta: `closeout:${hv.closeoutId.slice(0, 10)} · cand:${cid.slice(0, 10)}`,
         });
@@ -358,7 +360,10 @@ export function TriageView({
           </>
         )}
 
-        {selectedCandidate && selectedHarvest && (
+        {selectedCandidate && selectedHarvest && (() => {
+          const candRouteState = selectedCandidate.route_state as { route?: string; status?: string; reason?: string } | undefined;
+          const candDismissed = candRouteState?.status === 'dismissed';
+          return (
           <>
             <AccessionStrip
               nodes={[
@@ -373,12 +378,17 @@ export function TriageView({
                   <h1>{String(selectedCandidate.title ?? '收获候选知识')}</h1>
                   <div class="folio-sub">Closeout: {selectedHarvest.closeoutId}</div>
                 </div>
-                <span class="tag tag-info">{String(selectedCandidate.candidate_kind ?? 'reference')}</span>
+                <span class={`tag ${candDismissed ? 'tag-muted' : candRouteState?.status === 'applied' ? 'tag-ok' : 'tag-info'}`}>
+                  {candDismissed ? 'DISMISSED' : candRouteState ? `${candRouteState.route}:${candRouteState.status}` : String(selectedCandidate.candidate_kind ?? 'reference')}
+                </span>
               </div>
+              {candDismissed && candRouteState?.reason && (
+                <NoticeStrip tone="info" message={`忽略原因：${candRouteState.reason}`} />
+              )}
               <pre class="code-pre">{String(selectedCandidate.content ?? '')}</pre>
 
               <div class="inline-drawer">
-                <div class="sub-heading">发布为正式 Reference 或路由至 Skill 流程</div>
+                <div class="sub-heading">发布为正式 Reference、路由至 Skill 流程或忽略</div>
                 <div class="form-grid">
                   <div class="field-group">
                     <label class="field-label" for="pub-title">发布标题 Title</label>
@@ -410,6 +420,18 @@ export function TriageView({
                       onInput={e => setRouteSkill((e.target as HTMLInputElement).value)}
                     />
                   </div>
+                  {!candDismissed && (
+                    <div class="field-group">
+                      <label class="field-label" for="dismiss-reason">忽略原因 Reason (可选)</label>
+                      <input
+                        id="dismiss-reason"
+                        class="text-input"
+                        placeholder="例如：已被现有条目覆盖 / 重复 / 一次性过程噪音"
+                        value={dismissReason}
+                        onInput={e => setDismissReason((e.target as HTMLInputElement).value)}
+                      />
+                    </div>
+                  )}
                 </div>
               </div>
             </div>
@@ -417,60 +439,96 @@ export function TriageView({
             <div class="action-bar">
               <span class="folio-sub">候选 ID: {String(selectedCandidate.id ?? '').slice(0, 16)}</span>
               <div class="btn-row">
-                <button
-                  type="button"
-                  class="btn"
-                  disabled={busy}
-                  onClick={() => void runMutation(async () => {
-                    await bridge.routeCandidate({
-                      closeoutId: selectedHarvest.closeoutId,
-                      candidateId: String(selectedCandidate.id ?? ''),
-                      route: 'skill-design',
-                      status: 'routed',
-                      skillId: routeSkill || undefined,
-                    }, workspace);
-                    return '已标记路由至 ew-skill-design';
-                  })}
-                >
-                  路由至 Skill Design
-                </button>
-                <button
-                  type="button"
-                  class="btn"
-                  disabled={busy}
-                  onClick={() => void runMutation(async () => {
-                    await bridge.routeCandidate({
-                      closeoutId: selectedHarvest.closeoutId,
-                      candidateId: String(selectedCandidate.id ?? ''),
-                      route: 'skill-addition',
-                      status: 'routed',
-                      skillId: routeSkill || undefined,
-                    }, workspace);
-                    return '已标记路由至 Skill Addition';
-                  })}
-                >
-                  路由至 Skill Addition
-                </button>
-                <button
-                  type="button"
-                  class="btn btn-primary"
-                  disabled={busy}
-                  onClick={() => void runMutation(async () => {
-                    const res = await bridge.publishCandidate({
-                      closeoutId: selectedHarvest.closeoutId,
-                      candidateId: String(selectedCandidate.id ?? ''),
-                      title: publishTitle.trim() || String(selectedCandidate.title ?? 'Harvested Reference'),
-                      entry: publishEntry.trim() || undefined,
-                    }, workspace);
-                    return `已发布为 ${res.id}`;
-                  })}
-                >
-                  发布为 Reference
-                </button>
+                {candDismissed ? (
+                  <button
+                    type="button"
+                    class="btn btn-primary"
+                    disabled={busy}
+                    onClick={() => void runMutation(async () => {
+                      const res = await bridge.restoreCandidates({
+                        closeoutId: selectedHarvest.closeoutId,
+                        candidateId: String(selectedCandidate.id ?? ''),
+                      }, workspace);
+                      return `已找回 ${res.restored} 条候选`;
+                    })}
+                  >
+                    找回候选 (Restore)
+                  </button>
+                ) : (
+                  <>
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busy}
+                      onClick={() => void runMutation(async () => {
+                        const res = await bridge.dismissCandidates({
+                          closeoutId: selectedHarvest.closeoutId,
+                          candidateId: String(selectedCandidate.id ?? ''),
+                          reason: dismissReason.trim() || undefined,
+                        }, workspace);
+                        setDismissReason('');
+                        return `已忽略 ${res.dismissed} 条候选`;
+                      })}
+                    >
+                      忽略候选 (Dismiss)
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busy}
+                      onClick={() => void runMutation(async () => {
+                        await bridge.routeCandidate({
+                          closeoutId: selectedHarvest.closeoutId,
+                          candidateId: String(selectedCandidate.id ?? ''),
+                          route: 'skill-design',
+                          status: 'routed',
+                          skillId: routeSkill || undefined,
+                        }, workspace);
+                        return '已标记路由至 ew-skill-design';
+                      })}
+                    >
+                      路由至 Skill Design
+                    </button>
+                    <button
+                      type="button"
+                      class="btn"
+                      disabled={busy}
+                      onClick={() => void runMutation(async () => {
+                        await bridge.routeCandidate({
+                          closeoutId: selectedHarvest.closeoutId,
+                          candidateId: String(selectedCandidate.id ?? ''),
+                          route: 'skill-addition',
+                          status: 'routed',
+                          skillId: routeSkill || undefined,
+                        }, workspace);
+                        return '已标记路由至 Skill Addition';
+                      })}
+                    >
+                      路由至 Skill Addition
+                    </button>
+                    <button
+                      type="button"
+                      class="btn btn-primary"
+                      disabled={busy}
+                      onClick={() => void runMutation(async () => {
+                        const res = await bridge.publishCandidate({
+                          closeoutId: selectedHarvest.closeoutId,
+                          candidateId: String(selectedCandidate.id ?? ''),
+                          title: publishTitle.trim() || String(selectedCandidate.title ?? 'Harvested Reference'),
+                          entry: publishEntry.trim() || undefined,
+                        }, workspace);
+                        return `已发布为 ${res.id}`;
+                      })}
+                    >
+                      发布为 Reference
+                    </button>
+                  </>
+                )}
               </div>
             </div>
           </>
-        )}
+          );
+        })()}
 
         {selectedConflict && (
           <>

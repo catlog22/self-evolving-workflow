@@ -319,14 +319,34 @@ export function createEvolveMcpServer(options: McpAppServerOptions = {}): Evolve
   registerAppOnly('evolve_app_candidate_route', 'Record closeout candidate route decision', {
     closeoutId: z.string(),
     candidateId: z.string(),
-    route: z.enum(['wiki', 'skill-addition', 'skill-design', 'deterministic-check']),
-    status: z.enum(['routed', 'applied', 'rolled_back']),
+    route: z.enum(['wiki', 'skill-addition', 'skill-design', 'deterministic-check', 'dismissed']),
+    status: z.enum(['routed', 'applied', 'rolled_back', 'dismissed']),
     skillId: z.string().optional(),
     designTaskId: z.string().optional(),
     designReceiptId: z.string().optional(),
+    reason: z.string().optional(),
     scope: z.enum(['project', 'global']).optional(),
     workspace: z.string().optional(),
   }, args => services.triage.routeCandidate(args, args.workspace));
+
+  registerAppOnly('evolve_app_candidate_dismiss', 'Dismiss one or more closeout candidates', {
+    closeoutId: z.string(),
+    candidateId: z.string().optional(),
+    candidateIds: z.array(z.string()).optional(),
+    all: z.boolean().optional(),
+    reason: z.string().optional(),
+    scope: z.enum(['project', 'global']).optional(),
+    workspace: z.string().optional(),
+  }, args => services.triage.dismissCandidates(args, args.workspace));
+
+  registerAppOnly('evolve_app_candidate_restore', 'Restore dismissed closeout candidates back to pending', {
+    closeoutId: z.string(),
+    candidateId: z.string().optional(),
+    candidateIds: z.array(z.string()).optional(),
+    all: z.boolean().optional(),
+    scope: z.enum(['project', 'global']).optional(),
+    workspace: z.string().optional(),
+  }, args => services.triage.restoreCandidates(args, args.workspace));
 
   registerAppOnly('evolve_app_kb_list', 'List knowledge items', {
     scope: z.enum(['project', 'global', 'local']).optional(),

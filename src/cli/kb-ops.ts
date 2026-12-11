@@ -3,8 +3,9 @@ import { existsSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { join, resolve } from 'node:path';
 import {
-  formatHarvestProgress, harvestCompletion, harvestConversation, publishReference, readCloseoutCandidate, readCompletionReceipts,
-  readHarvest, readSkillCompletions, recordCandidateRoute, recordSkillCompletion, type HarvestOptions,
+  dismissCandidates, formatHarvestProgress, harvestCompletion, harvestConversation, parseCandidateRouteStatus,
+  publishReference, readCloseoutCandidate, readCompletionReceipts, readHarvest, readSkillCompletions,
+  recordCandidateRoute, recordSkillCompletion, restoreCandidates, type HarvestOptions,
 } from '../closeout.js';
 import { CodeGraph } from '../code.js';
 import { InputError, NotFoundError, evolvePath, requireText } from '../common.js';
@@ -400,8 +401,25 @@ async function handleKbHarvestAndCandidates(env: KnowledgeCliEnv): Promise<void>
   const [operation, ...targets] = args;
   const allowed = action === 'harvest'
     ? ['receipt', 'session', 'conversation', 'skill', 'scan', 'pending']
-    : ['show', 'route', 'publish'];
+    : ['show', 'route', 'publish', 'dismiss', 'restore'];
   if (!operation || !allowed.includes(operation)) throw new InputError('Unknown kb ' + action + ' operation');
+  if (operation === 'dismiss') {
+    const closeoutId = requireText(targets[0], 'closeout ID');
+    return print(dismissCandidates(wiki, {
+      closeoutId,
+      candidateIds: targets.slice(1),
+      all: Boolean(values.all),
+      reason: values.reason as string | undefined,
+    }));
+  }
+  if (operation === 'restore') {
+    const closeoutId = requireText(targets[0], 'closeout ID');
+    return print(restoreCandidates(wiki, {
+      closeoutId,
+      candidateIds: targets.slice(1),
+      all: Boolean(values.all),
+    }));
+  }
   if (operation === 'publish') {
     return print(publishReference(
       wiki, requireText(targets[0], 'closeout ID'), requireText(targets[1], 'candidate ID'),
@@ -411,13 +429,26 @@ async function handleKbHarvestAndCandidates(env: KnowledgeCliEnv): Promise<void>
   if (operation === 'route') {
     const closeoutId = requireText(targets[0], 'closeout ID');
     const candidateId = requireText(targets[1], 'candidate ID');
+    const routeStatus = values.status === undefined ? 'routed' : parseCandidateRouteStatus(values.status);
+    const reason = typeof values.reason === 'string' && values.reason.trim() ? values.reason.trim() : undefined;
     const candidate = readCloseoutCandidate(wiki, closeoutId, candidateId);
+    if (routeStatus === 'dismissed') {
+      recordCandidateRoute(wiki, { closeoutId, candidateId, route: 'dismissed', status: 'dismissed', ...(reason ? { reason } : {}) });
+      return print({
+        route: 'dismissed',
+        status: 'dismissed',
+        ...(reason ? { reason } : {}),
+        confidence: 'high',
+        reasons: [reason ?? 'Candidate dismissed during review'],
+        invoke_meta_skill: false,
+      });
+    }
     if (candidate.candidate_kind === 'deterministic_check') {
-      recordCandidateRoute(wiki, { closeoutId, candidateId, route: 'deterministic-check', status: 'routed' });
+      recordCandidateRoute(wiki, { closeoutId, candidateId, route: 'deterministic-check', status: routeStatus, ...(reason ? { reason } : {}) });
       return print({ route: 'deterministic-check', confidence: 'medium', reasons: ['Review reproducible rule for code, lint, test or hook; do not add Skill prose'], invoke_meta_skill: false });
     }
     if (candidate.candidate_kind === 'constraint') {
-      recordCandidateRoute(wiki, { closeoutId, candidateId, route: 'wiki', status: 'routed' });
+      recordCandidateRoute(wiki, { closeoutId, candidateId, route: 'wiki', status: routeStatus, ...(reason ? { reason } : {}) });
       return print({ route: 'wiki', confidence: 'medium', reasons: ['Durable constraint requires governed proposal and explicit approval'], invoke_meta_skill: false });
     }
     if (candidate.candidate_kind === 'workflow_issue' && !values.skill && !values['skill-intent']) {
@@ -444,7 +475,7 @@ async function handleKbHarvestAndCandidates(env: KnowledgeCliEnv): Promise<void>
     });
     if (decision.route !== 'skill-design') {
       recordCandidateRoute(wiki, {
-        closeoutId, candidateId, route: decision.route, status: 'routed', ...(skillId ? { skillId } : {}),
+        closeoutId, candidateId, route: decision.route, status: routeStatus, ...(skillId ? { skillId } : {}), ...(reason ? { reason } : {}),
       });
       return print(decision);
     }
@@ -453,7 +484,7 @@ async function handleKbHarvestAndCandidates(env: KnowledgeCliEnv): Promise<void>
       decision, skillId, skillVersion: values['skill-version'] as string | undefined,
     });
     recordCandidateRoute(wiki, {
-      closeoutId, candidateId, route: 'skill-design', status: 'routed', ...(skillId ? { skillId } : {}), designTaskId: task.id,
+      closeoutId, candidateId, route: 'skill-design', status: routeStatus, ...(skillId ? { skillId } : {}), designTaskId: task.id, ...(reason ? { reason } : {}),
     });
     return print({ ...decision, design_task: task });
   }

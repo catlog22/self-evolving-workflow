@@ -84,6 +84,8 @@ test('createEvolveMcpServer exposes SEP-1865 UI resource, 3 model-visible tools,
 
   const appOnly = tools.filter(tool => tool.name.startsWith('evolve_app_'));
   assert.ok(appOnly.length >= 25, 'Expected app-only tool suite');
+  assert.ok(appOnly.some(tool => tool.name === 'evolve_app_candidate_dismiss'), 'Expected evolve_app_candidate_dismiss tool');
+  assert.ok(appOnly.some(tool => tool.name === 'evolve_app_candidate_restore'), 'Expected evolve_app_candidate_restore tool');
   for (const tool of appOnly) {
     assert.deepEqual(tool._meta?.ui?.visibility, ['app'], `${tool.name} must restrict visibility to ["app"]`);
     assert.equal(tool._meta?.ui?.resourceUri, PANEL_RESOURCE_URI);

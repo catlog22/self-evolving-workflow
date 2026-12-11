@@ -111,6 +111,7 @@ test('createPanelServer supports full KB CRUD, governed Wiki diff/CAS apply, wor
 
   const health = await apiJson(url, token, '/api/v1/health');
   assert.equal(health.status, 200, health.raw);
+  assert.ok(health.body.capabilities.includes('candidates-dismiss'));
   assert.ok(health.body.capabilities.includes('kb-tiers'));
   assert.ok(health.body.capabilities.includes('kb-consolidate'));
 
@@ -430,6 +431,7 @@ test('panel HTTP API supports v0.11 memory tiers, topics, fuzzy drill-down, and 
 
   const health = await apiJson(url, token, '/api/v1/health');
   assert.equal(health.status, 200, health.raw);
+  assert.ok(health.body.capabilities.includes('candidates-dismiss'));
   assert.ok(health.body.capabilities.includes('kb-tiers'));
   assert.ok(health.body.capabilities.includes('kb-consolidate'));
 
@@ -779,4 +781,174 @@ test('POST /api/v1/hook-jobs/retry re-queues failed hook jobs and starts the bac
   });
   assert.equal(noopRes.status, 200);
   assert.equal(noopRes.body.retried, 0);
+});
+
+test('candidates dismiss/restore, route --status, publish auto-route, and legacy DB read compatibility', async t => {
+  const { createHash } = await import('node:crypto');
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+  mkdirSync(join(root, '.evolve'), { recursive: true });
+  mkdirSync(join(root, 'wiki', 'entries'), { recursive: true });
+
+  const closeoutId = createHash('sha256').update('closeout-dismiss-test').digest('hex');
+  const cand1 = createHash('sha256').update('cand-1').digest('hex');
+  const cand2 = createHash('sha256').update('cand-2').digest('hex');
+  const cand3 = createHash('sha256').update('cand-3').digest('hex');
+  const cand4 = createHash('sha256').update('cand-4').digest('hex');
+  const unknownCand = createHash('sha256').update('cand-missing').digest('hex');
+  const unknownCloseout = createHash('sha256').update('closeout-missing').digest('hex');
+
+  // Seed a legacy closeout.db whose candidate_routes table lacks the `reason` column
+  const dbPath = join(root, '.evolve', 'closeout.db');
+  const db = new DatabaseSync(dbPath);
+  db.exec(`
+    CREATE TABLE closeouts (
+      id TEXT PRIMARY KEY,
+      payload_hash TEXT NOT NULL,
+      candidates TEXT NOT NULL,
+      session_id TEXT,
+      receipt_id TEXT
+    );
+    CREATE TABLE candidate_routes (
+      closeout_id TEXT NOT NULL,
+      candidate_id TEXT NOT NULL,
+      route TEXT NOT NULL,
+      status TEXT NOT NULL,
+      skill_id TEXT,
+      design_task_id TEXT,
+      design_receipt_id TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (closeout_id, candidate_id)
+    );
+  `);
+  const candidatesPayload = [
+    { id: cand1, content: 'Publishable reference candidate.', sources: ['s:1'], matched_entry: null },
+    { id: cand2, content: 'Duplicate detail already covered.', sources: ['s:2'], matched_entry: null },
+    { id: cand3, content: 'Noise note to dismiss in batch.', sources: ['s:3'], matched_entry: null },
+    { id: cand4, content: 'Check rule already routed.', sources: ['s:4'], matched_entry: null, candidate_kind: 'deterministic_check' },
+  ];
+  db.prepare('INSERT INTO closeouts (id, payload_hash, candidates, session_id, receipt_id) VALUES (?, ?, ?, ?, ?)')
+    .run(closeoutId, 'h'.repeat(64), JSON.stringify(candidatesPayload), 'sess-cand-1', 'rcpt-cand-1');
+  db.prepare('INSERT INTO candidate_routes (closeout_id, candidate_id, route, status, updated_at) VALUES (?, ?, ?, ?, ?)')
+    .run(closeoutId, cand4, 'deterministic-check', 'routed', '2026-12-11T00:00:00.000Z');
+  db.close();
+
+  const server = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  // 1. Read-only GET /api/v1/triage works against legacy candidate_routes schema without `reason`
+  const initialTriage = await apiJson(url, token, '/api/v1/triage');
+  assert.equal(initialTriage.status, 200, initialTriage.raw);
+  const initialCands = initialTriage.body.harvests[0].candidates;
+  assert.equal(initialCands.find(c => c.id === cand4).route_state.route, 'deterministic-check');
+  assert.equal(initialCands.find(c => c.id === cand1).route_state, undefined);
+
+  // 2. Publishing a candidate automatically records route=wiki, status=applied
+  const pubRes = await apiJson(url, token, '/api/v1/candidates/publish', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand1, title: 'Published Ref', entry: 'entries/published-ref' }),
+  });
+  assert.equal(pubRes.status, 200, pubRes.raw);
+  assert.equal(pubRes.body.id, 'entries/published-ref');
+  const afterPub = await apiJson(url, token, '/api/v1/triage');
+  assert.deepEqual(
+    {
+      route: afterPub.body.harvests[0].candidates.find(c => c.id === cand1).route_state.route,
+      status: afterPub.body.harvests[0].candidates.find(c => c.id === cand1).route_state.status,
+    },
+    { route: 'wiki', status: 'applied' },
+  );
+
+  // 3. CLI batch dismiss with --reason migrates schema and records dismissed state
+  const cliPath = join(process.cwd(), 'dist', 'workflow-cli.js');
+  const runCli = args => JSON.parse(execFileSync(
+    process.execPath,
+    [cliPath, ...args, '--root', root],
+    { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] },
+  ));
+
+  const cliDismiss = runCli(['kb', 'candidates', 'dismiss', closeoutId, cand2, '--reason', 'covered by existing wiki']);
+  assert.equal(cliDismiss.dismissed, 1);
+  assert.deepEqual(cliDismiss.candidate_ids, [cand2]);
+  assert.equal(cliDismiss.status, 'dismissed');
+  assert.equal(cliDismiss.reason, 'covered by existing wiki');
+
+  // 4. CLI dismiss --all only dismisses remaining pending candidates (cand3), leaving applied (cand1) and routed (cand4) untouched
+  const cliDismissAll = runCli(['kb', 'candidates', 'dismiss', closeoutId, '--all', '--reason', 'batch cleanup']);
+  assert.equal(cliDismissAll.dismissed, 1);
+  assert.deepEqual(cliDismissAll.candidate_ids, [cand3]);
+
+  const afterDismiss = await apiJson(url, token, '/api/v1/triage');
+  const byId = Object.fromEntries(afterDismiss.body.harvests[0].candidates.map(c => [c.id, c.route_state]));
+  assert.equal(byId[cand1].status, 'applied');
+  assert.equal(byId[cand2].status, 'dismissed');
+  assert.equal(byId[cand2].reason, 'covered by existing wiki');
+  assert.equal(byId[cand3].status, 'dismissed');
+  assert.equal(byId[cand3].reason, 'batch cleanup');
+  assert.equal(byId[cand4].status, 'routed');
+
+  // 5. HTTP restore single candidate returns it to pending without touching sibling dismissed/routed candidates
+  const restoreOne = await apiJson(url, token, '/api/v1/candidates/restore', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand2 }),
+  });
+  assert.equal(restoreOne.status, 200, restoreOne.raw);
+  assert.equal(restoreOne.body.restored, 1);
+  assert.deepEqual(restoreOne.body.candidate_ids, [cand2]);
+
+  // 6. CLI route --status dismissed & CLI restore --all
+  const routeDismissed = runCli(['kb', 'candidates', 'route', closeoutId, cand2, '--status', 'dismissed', '--reason', 'duplicate']);
+  assert.equal(routeDismissed.route, 'dismissed');
+  assert.equal(routeDismissed.status, 'dismissed');
+  assert.equal(routeDismissed.reason, 'duplicate');
+
+  const restoreAll = runCli(['kb', 'candidates', 'restore', closeoutId, '--all']);
+  assert.equal(restoreAll.restored, 2);
+  assert.deepEqual(restoreAll.candidate_ids, [cand2, cand3]);
+
+  const afterRestore = await apiJson(url, token, '/api/v1/triage');
+  const byIdRestored = Object.fromEntries(afterRestore.body.harvests[0].candidates.map(c => [c.id, c.route_state]));
+  assert.equal(byIdRestored[cand1].status, 'applied');
+  assert.equal(byIdRestored[cand2], undefined);
+  assert.equal(byIdRestored[cand3], undefined);
+  assert.equal(byIdRestored[cand4].status, 'routed');
+
+  // 7. HTTP batch dismiss via candidateIds + validation guards
+  const httpBatch = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateIds: [cand2, cand3], reason: 'noise' }),
+  });
+  assert.equal(httpBatch.status, 200, httpBatch.raw);
+  assert.equal(httpBatch.body.dismissed, 2);
+
+  const badMember = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateIds: [unknownCand] }),
+  });
+  assert.equal(badMember.status, 400);
+
+  const badCombo = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateIds: [cand2], all: true }),
+  });
+  assert.equal(badCombo.status, 400);
+
+  const missingCloseout = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId: unknownCloseout, all: true }),
+  });
+  assert.equal(missingCloseout.status, 404);
+
+  const badRouteEnum = await apiJson(url, token, '/api/v1/candidates/route', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand2, route: 'bogus', status: 'routed' }),
+  });
+  assert.equal(badRouteEnum.status, 400);
+
+  const badStatusEnum = await apiJson(url, token, '/api/v1/candidates/route', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: cand2, route: 'wiki', status: 'bogus' }),
+  });
+  assert.equal(badStatusEnum.status, 400);
 });
