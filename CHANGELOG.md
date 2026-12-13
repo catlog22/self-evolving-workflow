@@ -2,6 +2,22 @@
 
 All notable changes to `self-evolving-workflow` are documented in this file.
 
+## [0.13.0] - 2026-12-13
+
+### 中文说明
+
+- **记忆图谱、事件时序、活体观察与上下文预算（`src/memory-graph.ts`、`src/living-observations.ts`、`src/memory.ts`、`src/search.ts`、`src/cli/kb-ops.ts`）**：新增 `memory_entities` / `memory_links` 记忆图谱与多跳实体/因果/时序/替代关联扩散检索；为情景记忆补充 `--occurred-at` / `--valid-until` / `--occurred-after` / `--occurred-before` 时序过滤与有效期控制；新增遥测驱动的热点主题活体观察（`evolve kb observations [list|refresh|get|propose]`，`--min-proof`）并支持转提 Wiki 变更；为 `search --mode context` 新增统一字符/Token 预算（`--budget-chars` / `--budget-tokens`），同步改进 Wiki `propose` 的 `promoted_from` 合并与缺失提示及 `ew-knowledge-curate` 指南。
+- **Evolve Studio 控制台重构与面板/MCP 能力扩展（`ui/*`、`scripts/build-ui.mjs`、`src/panel/*`、`src/mcp-app-server.ts`、`bin/evolve-mcp.mjs`）**：将单文件 Evolve Studio 前端重构为无外部框架依赖的模块化 Vanilla JS + `beautiful-mermaid` + `host-bridge.ts` 架构（移除 Preact），新增 Doctor 诊断页、工作流执行进度与多 Worktree 回退读取、命令栏、多语言及可视化图表；拆分 `api-router.ts`、`studio-service.ts` 与 `workflow-progress.ts`，扩展 `hook-jobs-dismiss`、`candidates-dismiss`、`studio-actions`、`workflow-progress` 等面板能力；统一 AGY `mcp_config.json` 服务名为 `ui` 并增强 `bin/evolve-mcp.mjs` 插件目录防锁与 `EVOLVE_CLI_ENTRY` 启动支持，同时在 `src/install/fs-sync.ts` 增加 Windows `EBUSY`/`EPERM` 目录原地镜像同步回退。
+- **分层模糊记忆面板 API、LLM JSON 修复与 Hook 稳定性增强（PR #6、PR #7、PR #8）**：暴露 v0.11 分层记忆、模糊下钻、主题统计、`consolidate` API 与 `closeouts` 状态过滤，加固模糊整理并发提交守卫与 `dryRun` 冲突上报；修复 LLM 返回未转义 JSON 引号并区分重试时的语法错误；保留版本管理器稳定 Hook 路径，并在面板重试 Hook 作业时自动唤醒后台 Worker。
+- **验证**：新增 `test/hindsight-complex-kb.test.mjs` 与 `test/hindsight-memory-enhancements.test.mjs`；`npm test`（含 `npm run build` 与全量 `test/*.test.mjs`）`225/225` 通过（0 失败 / 0 跳过）、`npm run test:ew-layout` 通过、`node dist/workflow-cli.js skill validate --all --working-tree` `32/32` 通过、`npm pack --dry-run` `631` 个文件（打包 `8.3 MB` / 解包 `19.4 MB`）。
+
+### English Summary
+
+- **Memory Graph, Temporal Filtering, Living Observations & Unified Context Budget (`src/memory-graph.ts`, `src/living-observations.ts`, `src/memory.ts`, `src/search.ts`, `src/cli/kb-ops.ts`)**: Added `memory_entities` / `memory_links` tables for multi-hop entity, causal, temporal, and supersedes graph expansion; added `--occurred-at`, `--valid-until`, `--occurred-after`, and `--occurred-before` temporal filtering for episodic memories; added telemetry-driven living observations (`evolve kb observations [list|refresh|get|propose]`, `--min-proof`) with Wiki promotion support; added `--budget-chars` / `--budget-tokens` budgets to `search --mode context`, plus improved Wiki `propose` `promoted_from` handling and `ew-knowledge-curate` guidance.
+- **Evolve Studio Workbench Overhaul, Panel API & MCP Upgrades (`ui/*`, `scripts/build-ui.mjs`, `src/panel/*`, `src/mcp-app-server.ts`, `bin/evolve-mcp.mjs`)**: Rebuilt the self-contained Evolve Studio UI as framework-free modular Vanilla JS + `beautiful-mermaid` + `host-bridge.ts` (removing Preact), adding the Doctor tab, workflow execution progress with worktree fallback reads, command bar, i18n, and charts; modularized `api-router.ts`, `studio-service.ts`, and `workflow-progress.ts` with `hook-jobs-dismiss`, `candidates-dismiss`, `studio-actions`, and `workflow-progress` capabilities; aligned AGY `mcp_config.json` server name to `ui`, hardened `bin/evolve-mcp.mjs` against locking installed plugin directories (with `EVOLVE_CLI_ENTRY` support), and added in-place mirror sync fallback on Windows `EBUSY`/`EPERM` in `src/install/fs-sync.ts`.
+- **Fuzzy Memory Panel APIs, LLM JSON Repair & Hook Reliability (PR #6, PR #7, PR #8)**: Exposed v0.11 memory tiers, fuzzy drill-down, topics, `consolidate` APIs, and optional `closeouts` state filtering with concurrency guards and `dryRun` conflict reporting; repaired unescaped JSON quotes in LLM responses while distinguishing syntax errors on retry; preserved stable version-manager hook paths and auto-started the background worker on panel hook retries.
+- **Verification**: Added `test/hindsight-complex-kb.test.mjs` and `test/hindsight-memory-enhancements.test.mjs`; `npm test` (`npm run build` + `test/*.test.mjs`) passed `225/225` (0 failed, 0 skipped), `npm run test:ew-layout` passed, `skill validate --all --working-tree` passed `32/32`, and `npm pack --dry-run` produced `631` files (`8.3 MB` packed / `19.4 MB` unpacked).
+
 ## [0.12.0] - 2026-12-07
 
 ### 中文说明
