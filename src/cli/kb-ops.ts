@@ -31,6 +31,9 @@ import { defaultMemoryDbPath, MemoryStore, type ConversationMessage, type Memory
 import {
   consolidateMemories, renderConsolidateCompact, type ConsolidationMode,
 } from '../memory-consolidate.js';
+import {
+  proposeObservationToWiki, refreshLivingObservations, renderObservationsCompact,
+} from '../living-observations.js';
 import { createModelClient } from '../upstream/llm.js';
 import {
   drainNativeCloseouts, hasPendingNativeCloseouts, matchesCloseoutStateFilter,
@@ -48,7 +51,7 @@ import { decideSkillRoute } from '../skill-route.js';
 import { migrateKnowledgeStorage } from '../storage-migration.js';
 import { applyWikiChange, listWikiChanges, proposeWikiChange } from '../wiki-change.js';
 import { migrateLegacyWiki } from '../wiki-migration.js';
-import { initWiki } from '../wiki.js';
+import { initWiki, readWikiPurpose } from '../wiki.js';
 import {
   commandFlags, floatOption, hasOtherPage, numberOption, readJsonWithBom, type KnowledgeCliEnv,
 } from './context.js';
@@ -189,6 +192,8 @@ async function handleKbCrud(env: KnowledgeCliEnv): Promise<void> {
       : undefined,
     topic: typeof values.topic === 'string' ? values.topic : undefined,
     tags: Array.isArray(values.tag) ? values.tag as string[] : undefined,
+    occurredAt: typeof values['occurred-at'] === 'string' ? values['occurred-at'] : undefined,
+    validUntil: typeof values['valid-until'] === 'string' ? values['valid-until'] : undefined,
     supersedes: values.supersedes as string[] | undefined,
     supersededBy: typeof values['superseded-by'] === 'string' ? values['superseded-by'] : undefined,
     promotedFrom: values['promoted-from'] as string[] | undefined,
@@ -373,8 +378,10 @@ async function handleKbMemoryAndHooks(env: KnowledgeCliEnv): Promise<boolean> {
     if (!Array.isArray(messages)) throw new InputError('Messages file must contain a JSON array');
     const mode = typeof values.mode === 'string' ? values.mode : 'chat';
     if (mode !== 'chat' && mode !== 'code') throw new InputError('mode must be chat or code');
+    const mission = readWikiPurpose(writeRoot);
     print(await memory.extract(messages as ConversationMessage[], {
       session: requireText(values.session, 'session'), mode, llm: modelClient(),
+      ...(mission ? { mission } : {}),
     }));
     return true;
   }
@@ -727,6 +734,9 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     const settings = memoryModelSettings(root);
     const hasModel = Boolean(settings.baseUrl && settings.model);
     const llm = mode === 'extractive' ? undefined : (mode === 'llm' || hasModel ? modelClient() : undefined);
+    if (!dryRun) {
+      memory.backfillGraph();
+    }
     const report = await consolidateMemories(memory, {
       mode,
       dryRun,
@@ -739,6 +749,75 @@ export async function handleKbCommand(env: KnowledgeCliEnv): Promise<boolean> {
     });
     if (format === 'compact') { process.stdout.write(renderConsolidateCompact(report)); return true; }
     print(report);
+    return true;
+  }
+  if (action === 'observations') {
+    const sub = args[0] ?? 'list';
+    if (!['list', 'refresh', 'get', 'propose'].includes(sub)) {
+      throw new InputError('kb observations expects list, refresh, get or propose');
+    }
+    if (sub === 'refresh') {
+      const rawMode = typeof values.mode === 'string' ? values.mode : (values['no-llm'] ? 'extractive' : 'auto');
+      if (rawMode !== 'auto' && rawMode !== 'extractive' && rawMode !== 'llm') {
+        throw new InputError('observations refresh --mode must be auto, extractive or llm');
+      }
+      const mode = values['no-llm'] ? 'extractive' : rawMode;
+      const dryRun = Boolean(values['dry-run']);
+      const memory = env.openMemory(writeRoot, dryRun, writeScope === 'project');
+      const settings = memoryModelSettings(root);
+      const hasModel = Boolean(settings.baseUrl && settings.model);
+      const llm = mode === 'extractive' ? undefined : (mode === 'llm' || hasModel ? modelClient() : undefined);
+      const report = await refreshLivingObservations(memory, {
+        mode,
+        dryRun,
+        minProofCount: numberOption(values['min-proof'], 'min-proof'),
+        maxObservations: env.limit,
+        llm,
+        telemetryRoot: writeRoot,
+        globalRoot,
+        scope: writeScope,
+      });
+      if (format === 'compact') {
+        process.stdout.write(renderObservationsCompact(report.observations));
+        return true;
+      }
+      print(report);
+      return true;
+    }
+    if (sub === 'get') {
+      const target = requireText(args[1], 'observation ID or topic');
+      const kb = openKnowledge(false);
+      const obs = kb.getObservation(target, scope);
+      if (!obs) throw new NotFoundError(`Observation not found: ${target}`);
+      if (format === 'compact') {
+        process.stdout.write(renderObservationsCompact([obs]));
+        return true;
+      }
+      print(obs);
+      return true;
+    }
+    if (sub === 'propose') {
+      const target = requireText(args[1], 'observation ID or topic');
+      const kb = openKnowledge(false);
+      const obs = kb.getObservation(target, scope);
+      if (!obs) throw new NotFoundError(`Observation not found: ${target}`);
+      const proposed = proposeObservationToWiki(wiki, obs, {
+        scope: values['entry-scope'] as string[] | undefined,
+        categories: values.category as string[] | undefined,
+      });
+      print(values.apply ? applyWikiChange(wiki, proposed.id) : proposed);
+      return true;
+    }
+    const kb = openKnowledge(false);
+    const observations = kb.listObservations(scope, {
+      topic: typeof values.topic === 'string' ? values.topic : undefined,
+      limit: env.limit,
+    });
+    if (format === 'compact') {
+      process.stdout.write(renderObservationsCompact(observations));
+      return true;
+    }
+    print({ scope, total: observations.length, observations });
     return true;
   }
   if (action === 'topics') {

@@ -10,6 +10,7 @@ import type {
   MemoryLifecycleStatus, MemoryRecord, MemoryRecordKind, MemoryStore,
   MemorySynthesisMode, MemoryTier, MemoryTierPromotionEvent, MemoryTopicSummary,
 } from './memory.js';
+import type { LivingObservationRecord } from './living-observations.js';
 import { classifyMemoryDynamic, maybeAutoConsolidate } from './memory-consolidate.js';
 import { rrfMerge } from './upstream/search-utils.js';
 import { slugify } from './upstream/slug.js';
@@ -48,6 +49,8 @@ export interface KnowledgeInput {
   topic?: string;
   tags?: string[];
   synthesisMode?: MemorySynthesisMode;
+  occurredAt?: string;
+  validUntil?: string;
   supersededBy?: string;
   supersedes?: string[];
   promotedFrom?: string[];
@@ -93,6 +96,10 @@ export interface KnowledgeFilters {
   withinFuzzyId?: string;
   expandFuzzy?: boolean;
   includeMembers?: boolean;
+  occurredAfter?: string;
+  occurredBefore?: string;
+  seedEntities?: readonly string[];
+  graphHops?: number;
   limit?: number;
   page?: number;
   hop?: number;
@@ -150,6 +157,8 @@ export interface KnowledgeRecord {
   supersededBy?: string;
   exactValues?: string[];
   sourceMessageScope?: 'messages' | 'turn';
+  occurredAt?: string;
+  validUntil?: string;
   createdAt?: string;
   updatedAt?: string;
   version?: number;
@@ -222,6 +231,10 @@ function memoryToRecord(record: MemoryRecord, scope: KnowledgeLayerScope, score?
     ...(record.supersededBy ? { supersededBy: record.supersededBy } : {}),
     ...(record.exactValues ? { exactValues: record.exactValues } : {}),
     ...(record.sourceMessageScope ? { sourceMessageScope: record.sourceMessageScope } : {}),
+    ...(record.occurredAt ? { occurredAt: record.occurredAt } : {}),
+    ...(record.validUntil ? { validUntil: record.validUntil } : {}),
+    ...(record.hop !== undefined ? { hop: record.hop } : {}),
+    ...(record.via ? { via: record.via } : {}),
     createdAt: record.createdAt,
     updatedAt: record.updatedAt,
     version: record.version,
@@ -409,6 +422,8 @@ export class KnowledgeStore {
         topic: input.topic ?? autoTax?.topic,
         tags: input.tags ?? autoTax?.tags,
         synthesisMode: input.synthesisMode,
+        occurredAt: input.occurredAt,
+        validUntil: input.validUntil,
         supersededBy: input.supersededBy,
         sourceMessageIds: input.sourceMessageIds ?? input.sources,
       });
@@ -416,7 +431,11 @@ export class KnowledgeStore {
       for (const target of input.supersedes ?? []) {
         const resolved = layer.memory.get(target, { trackUsage: false });
         if (resolved && resolved.id !== saved.id) {
-          await layer.memory.update(resolved.id, { status: 'superseded', supersededBy: saved.id });
+          await layer.memory.update(resolved.id, {
+            status: 'superseded',
+            supersededBy: saved.id,
+            validUntil: saved.occurredAt ?? new Date().toISOString(),
+          });
           supersededIds.add(resolved.id);
         }
       }
@@ -724,6 +743,8 @@ export class KnowledgeStore {
           ...(input.tier !== undefined ? { tier: input.tier } : {}),
           ...(input.topic !== undefined ? { topic: input.topic } : {}),
           ...(input.tags !== undefined ? { tags: input.tags } : {}),
+          ...(input.occurredAt !== undefined ? { occurredAt: input.occurredAt } : {}),
+          ...(input.validUntil !== undefined ? { validUntil: input.validUntil } : {}),
           ...(input.supersededBy !== undefined ? { supersededBy: input.supersededBy } : {}),
           ...(sourceMessageIds !== undefined ? { sourceMessageIds } : {}),
         });
@@ -732,7 +753,11 @@ export class KnowledgeStore {
         for (const target of input.supersedes ?? []) {
           const resolved = layer.memory.get(target, { trackUsage: false });
           if (resolved && resolved.id !== updated.id) {
-            await layer.memory.update(resolved.id, { status: 'superseded', supersededBy: updated.id });
+            await layer.memory.update(resolved.id, {
+              status: 'superseded',
+              supersededBy: updated.id,
+              validUntil: updated.occurredAt ?? new Date().toISOString(),
+            });
             if (tRoot) {
               recordLineageEdge(tRoot, {
                 fromId: updated.id,
@@ -844,7 +869,8 @@ export class KnowledgeStore {
     const hasMemoryOnlyFilters = Boolean(
       filters.type !== undefined || filters.scene !== undefined || filters.session !== undefined ||
       filters.tier !== undefined || filters.recordKind !== undefined || filters.topic !== undefined ||
-      filters.tag !== undefined || filters.withinFuzzyId !== undefined,
+      filters.tag !== undefined || filters.withinFuzzyId !== undefined ||
+      filters.occurredAfter !== undefined || filters.occurredBefore !== undefined,
     );
     const includeWiki = filters.kind !== 'episodic' && !hasMemoryOnlyFilters;
     const hasWikiOnlyFilters = Boolean(
@@ -899,6 +925,8 @@ export class KnowledgeStore {
             topic: filters.topic,
             tag: filters.tag,
             withinFuzzyId: filters.withinFuzzyId,
+            occurredAfter: filters.occurredAfter,
+            occurredBefore: filters.occurredBefore,
           });
           for (const rec of batch.results) {
             if (seenMemory.has(rec.id)) continue;
@@ -1076,7 +1104,8 @@ export class KnowledgeStore {
     const hasMemoryOnlyFilters = Boolean(
       filters.type !== undefined || filters.scene !== undefined || filters.session !== undefined ||
       filters.tier !== undefined || filters.recordKind !== undefined || filters.topic !== undefined ||
-      filters.tag !== undefined || filters.withinFuzzyId !== undefined,
+      filters.tag !== undefined || filters.withinFuzzyId !== undefined ||
+      filters.occurredAfter !== undefined || filters.occurredBefore !== undefined,
     );
     const includeWiki = filters.kind !== 'episodic' && !hasMemoryOnlyFilters;
     const hasWikiOnlyFilters = Boolean(
@@ -1178,6 +1207,10 @@ export class KnowledgeStore {
             tag: filters.tag,
             withinFuzzyId: filters.withinFuzzyId,
             expandFuzzy: filters.expandFuzzy,
+            occurredAfter: filters.occurredAfter,
+            occurredBefore: filters.occurredBefore,
+            seedEntities: filters.seedEntities,
+            graphHops: filters.graphHops ?? hop,
             nowMs: filters.nowMs,
             applyDecay: filters.applyDecay,
             trackUsage: false,
@@ -1304,5 +1337,112 @@ export class KnowledgeStore {
       }
     }
     return out.sort((a, b) => b.total - a.total || a.topic.localeCompare(b.topic));
+  }
+
+  /**
+   * 通过外部实体锚点（如 CodeGraph 命中的文件路径或符号名）跨层检索关联记忆。
+   */
+  searchMemoriesByEntities(
+    rawEntities: readonly string[],
+    filters: Pick<KnowledgeFilters, 'scope' | 'limit' | 'type' | 'scene' | 'session' | 'tier' | 'recordKind' | 'topic' | 'tag' | 'occurredAfter' | 'occurredBefore' | 'graphHops' | 'nowMs' | 'applyDecay'> = {},
+  ): Array<KnowledgeRecord & { score: number }> {
+    if (!rawEntities.length) return [];
+    const seen = new Set<string>();
+    const out: Array<KnowledgeRecord & { score: number }> = [];
+    for (const layer of this.layersForScope(filters.scope ?? 'local')) {
+      if (!layer.memory) continue;
+      const hits = layer.memory.searchByEntities(rawEntities, {
+        limit: filters.limit ?? 10,
+        type: filters.type,
+        scene: filters.scene,
+        session: filters.session,
+        tier: filters.tier,
+        recordKind: filters.recordKind,
+        topic: filters.topic,
+        tag: filters.tag,
+        occurredAfter: filters.occurredAfter,
+        occurredBefore: filters.occurredBefore,
+        graphHops: filters.graphHops ?? 1,
+        nowMs: filters.nowMs,
+        applyDecay: filters.applyDecay,
+      });
+      for (const hit of hits) {
+        if (seen.has(hit.id)) continue;
+        seen.add(hit.id);
+        out.push({ ...memoryToRecord(hit, layer.scope, hit.score), score: hit.score });
+      }
+    }
+    return out.sort((a, b) => b.score - a.score || a.id.localeCompare(b.id));
+  }
+
+  listObservations(
+    scope: KnowledgeScope = 'local',
+    options: { status?: 'active' | 'archived' | 'all'; topic?: string; limit?: number } = {},
+  ): Array<LivingObservationRecord & { scope: KnowledgeLayerScope }> {
+    const seen = new Set<string>();
+    const out: Array<LivingObservationRecord & { scope: KnowledgeLayerScope }> = [];
+    for (const layer of this.layersForScope(scope)) {
+      if (!layer.memory) continue;
+      for (const item of layer.memory.listObservations(options)) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        out.push({ ...item, scope: layer.scope });
+      }
+    }
+    return out.sort((a, b) => b.hotQueryScore - a.hotQueryScore || b.proofCount - a.proofCount || a.id.localeCompare(b.id));
+  }
+
+  getObservation(idOrTopic: string, scope: KnowledgeScope = 'local'): (LivingObservationRecord & { scope: KnowledgeLayerScope }) | undefined {
+    for (const layer of this.layersForScope(scope)) {
+      if (!layer.memory) continue;
+      const found = layer.memory.getObservation(idOrTopic);
+      if (found) return { ...found, scope: layer.scope };
+    }
+    return undefined;
+  }
+
+  searchObservations(
+    query: string,
+    options: { scope?: KnowledgeScope; limit?: number } = {},
+  ): Array<{
+    id: string;
+    topic: string;
+    title: string;
+    summary: string;
+    proof_count: number;
+    source_memory_ids: string[];
+    entities: string[];
+    confidence: 'high' | 'medium' | 'low' | 'contested';
+    has_conflicts: boolean;
+    scope: KnowledgeLayerScope;
+    updated_at: string;
+  }> {
+    const limit = Math.max(1, options.limit ?? 3);
+    const seen = new Set<string>();
+    const hits: Array<LivingObservationRecord & { score: number; scope: KnowledgeLayerScope }> = [];
+    for (const layer of this.layersForScope(options.scope ?? 'local')) {
+      if (!layer.memory) continue;
+      for (const item of layer.memory.searchObservations(query, limit)) {
+        if (seen.has(item.id)) continue;
+        seen.add(item.id);
+        hits.push({ ...item, scope: layer.scope });
+      }
+    }
+    return hits
+      .sort((a, b) => b.score - a.score || b.proofCount - a.proofCount || a.id.localeCompare(b.id))
+      .slice(0, limit)
+      .map(item => ({
+        id: item.id,
+        topic: item.topic,
+        title: item.title,
+        summary: item.summary,
+        proof_count: item.proofCount,
+        source_memory_ids: item.sourceMemoryIds,
+        entities: item.entities,
+        confidence: item.confidence,
+        has_conflicts: item.hasConflicts,
+        scope: item.scope,
+        updated_at: item.updatedAt,
+      }));
   }
 }

@@ -8,6 +8,7 @@ import {
   listLineageEdges,
   resolveConflictById,
   syncLintConflicts,
+  telemetryRootsForScope,
   type ConflictRecord,
   type KnowledgeAnalyticsReport,
   type LineageRecord,
@@ -183,7 +184,9 @@ export function mapKnowledgeRecord(record: KnowledgeRecord): PanelKnowledgeItemD
   };
 }
 
-export function mapWikiChange(raw: ReturnType<typeof listWikiChanges>[number]): PanelWikiChangeDto {
+export function mapWikiChange(
+  raw: ReturnType<typeof listWikiChanges>[number] & { warnings?: string[] },
+): PanelWikiChangeDto {
   return {
     id: raw.id,
     entry: raw.entry,
@@ -197,6 +200,7 @@ export function mapWikiChange(raw: ReturnType<typeof listWikiChanges>[number]): 
     ...(raw.review ? { review: raw.review } : {}),
     ...(raw.candidate ? { candidate: raw.candidate } : {}),
     ...(raw.applied_at ? { appliedAt: raw.applied_at } : {}),
+    ...(raw.warnings?.length ? { warnings: raw.warnings } : {}),
   };
 }
 
@@ -534,11 +538,30 @@ export class PanelKbService {
         scope,
         layers,
       });
+      const telemetryRoots = telemetryRootsForScope(ctx.root, ctx.globalRoot, scope);
       if (options.syncLint) {
-        syncLintConflicts(ctx.root, lint);
+        for (const tRoot of telemetryRoots) {
+          syncLintConflicts(tRoot, lint);
+        }
       }
-      const conflicts = listConflicts(ctx.root, { status: 'all', limit: 200 });
-      const lineage = listLineageEdges(ctx.root);
+      const conflicts: ConflictRecord[] = [];
+      const seenConflicts = new Set<string>();
+      const lineage: LineageRecord[] = [];
+      const seenLineage = new Set<string>();
+      for (const tRoot of telemetryRoots) {
+        for (const item of listConflicts(tRoot, { status: 'all', limit: 200 })) {
+          if (!seenConflicts.has(item.conflict_id)) {
+            seenConflicts.add(item.conflict_id);
+            conflicts.push(item);
+          }
+        }
+        for (const edge of listLineageEdges(tRoot)) {
+          if (!seenLineage.has(edge.id)) {
+            seenLineage.add(edge.id);
+            lineage.push(edge);
+          }
+        }
+      }
       return { analytics, lint, conflicts, lineage };
     } finally {
       ctx.close();

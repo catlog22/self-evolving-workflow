@@ -26,6 +26,7 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb init|build|ingest <file>               Initialize, index or ingest knowledge documents
   kb lint                                  Audit knowledge freshness, conflicts and anchors
   kb consolidate                           Dynamically classify and fold cold memories into fuzzy summaries (--mode auto|extractive|llm)
+  kb observations [list|refresh|get|propose] Manage telemetry-driven hot-topic living observations (--min-proof, --mode)
   kb topics                                List dynamic episodic topics and tier distribution
   kb analytics                             Summarize query hotspots, hit/read matrix and gaps
   kb conflicts [resolve <id>]              List or resolve recorded knowledge conflicts
@@ -87,7 +88,14 @@ Options:
   --members             Include member list when reading a fuzzy memory via kb get
   --expand-fuzzy        Automatically include top matching members for fuzzy search hits
   --min-cluster <n>     Minimum member count to form a fuzzy memory (default 3)
+  --min-proof <n>       Minimum supporting memories to synthesize a living observation (default 2)
   --force-fold          Consolidate eligible non-conflicting memories regardless of decay threshold
+  --occurred-at <iso>   Event occurrence timestamp (ISO 8601) when adding/updating episodic memory
+  --valid-until <iso>   Optional expiration timestamp (ISO 8601) for episodic memory
+  --occurred-after <iso> Filter memories occurring at or after ISO timestamp
+  --occurred-before <iso> Filter memories occurring at or before ISO timestamp
+  --budget-chars <n>    Unified character budget for search --mode context across all sections
+  --budget-tokens <n>   Unified token budget for search --mode context (approx. 3.5 chars/token)
   --limit <n>           Maximum results (default 10); context keeps all applicable constraints
   --page <n>            Page number for merged search, kb list/search or conversation
   --hop <n>             Knowledge graph expansion depth
@@ -106,7 +114,7 @@ Options:
   --verbose             Return full unslimmed debug fields and pretty JSON
   --supersedes <id>     Mark earlier record(s) superseded (repeatable)
   --superseded-by <id>  Record successor entry ID when retiring or replacing
-  --promoted-from <id>  Record source episodic/wiki ID(s) when promoting (repeatable)
+  --promoted-from <id>  Record source episodic/wiki ID(s) on create or update/merge (repeatable)
   --merged-from <id>    Record merged source entry ID(s) (repeatable)
   --target <name>       Export target adapter: json (default), markdown, notion, or plugin name
   --target-profile <id> Sync state profile key for incremental export
@@ -257,6 +265,13 @@ export const knowledgeOptions = {
   members: { type: 'boolean' },
   'expand-fuzzy': { type: 'boolean' },
   'min-cluster': { type: 'string' },
+  'min-proof': { type: 'string' },
   'max-fuzzy-parents': { type: 'string' },
   'force-fold': { type: 'boolean' },
+  'occurred-at': { type: 'string' },
+  'valid-until': { type: 'string' },
+  'occurred-after': { type: 'string' },
+  'occurred-before': { type: 'string' },
+  'budget-chars': { type: 'string' },
+  'budget-tokens': { type: 'string' },
 } as const;

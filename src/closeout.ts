@@ -92,10 +92,11 @@ const maintenanceSkills = new Set(['ew-knowledge', 'workflow-closeout', 'workflo
 
 export interface CandidateRouteState {
   route: 'wiki' | 'skill-addition' | 'skill-design' | 'deterministic-check';
-  status: 'routed' | 'applied' | 'rolled_back';
+  status: 'routed' | 'applied' | 'rolled_back' | 'dismissed';
   skill_id?: string;
   design_task_id?: string;
   design_receipt_id?: string;
+  reason?: string;
   updated_at: string;
 }
 
@@ -625,6 +626,12 @@ function addCloseoutColumn(db: ReturnType<typeof openDb>, column: 'session_id' |
   }
 }
 
+function candidateRouteColumns(db: ReturnType<typeof openDb>): Set<string> {
+  return new Set(
+    (db.prepare('PRAGMA table_info(candidate_routes)').all() as Array<{ name: string }>).map(col => col.name),
+  );
+}
+
 function ensureCandidateRoutesTable(db: ReturnType<typeof openDb>): void {
   db.exec(`CREATE TABLE IF NOT EXISTS candidate_routes (
     closeout_id TEXT NOT NULL,
@@ -634,9 +641,13 @@ function ensureCandidateRoutesTable(db: ReturnType<typeof openDb>): void {
     skill_id TEXT,
     design_task_id TEXT,
     design_receipt_id TEXT,
+    reason TEXT,
     updated_at TEXT NOT NULL,
     PRIMARY KEY (closeout_id, candidate_id)
   )`);
+  if (!candidateRouteColumns(db).has('reason')) {
+    db.exec('ALTER TABLE candidate_routes ADD COLUMN reason TEXT');
+  }
 }
 
 export function recordCandidateRoute(wiki: Wiki, input: {
@@ -647,6 +658,7 @@ export function recordCandidateRoute(wiki: Wiki, input: {
   skillId?: string;
   designTaskId?: string;
   designReceiptId?: string;
+  reason?: string;
 }): CandidateRouteState {
   const path = ledgerPath(wiki);
   mkdirSync(dirname(path), { recursive: true });
@@ -654,16 +666,18 @@ export function recordCandidateRoute(wiki: Wiki, input: {
   try {
     ensureCandidateRoutesTable(db);
     const updatedAt = new Date().toISOString();
+    const cleanReason = input.reason?.trim() || undefined;
     db.prepare(`
       INSERT INTO candidate_routes (
-        closeout_id, candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+        closeout_id, candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(closeout_id, candidate_id) DO UPDATE SET
         route = excluded.route,
         status = excluded.status,
         skill_id = COALESCE(excluded.skill_id, candidate_routes.skill_id),
         design_task_id = COALESCE(excluded.design_task_id, candidate_routes.design_task_id),
         design_receipt_id = COALESCE(excluded.design_receipt_id, candidate_routes.design_receipt_id),
+        reason = CASE WHEN excluded.status = 'dismissed' THEN COALESCE(excluded.reason, candidate_routes.reason) ELSE excluded.reason END,
         updated_at = excluded.updated_at
     `).run(
       input.closeoutId,
@@ -673,6 +687,7 @@ export function recordCandidateRoute(wiki: Wiki, input: {
       input.skillId ?? null,
       input.designTaskId ?? null,
       input.designReceiptId ?? null,
+      cleanReason ?? null,
       updatedAt,
     );
     return {
@@ -681,8 +696,57 @@ export function recordCandidateRoute(wiki: Wiki, input: {
       ...(input.skillId ? { skill_id: input.skillId } : {}),
       ...(input.designTaskId ? { design_task_id: input.designTaskId } : {}),
       ...(input.designReceiptId ? { design_receipt_id: input.designReceiptId } : {}),
+      ...(cleanReason ? { reason: cleanReason } : {}),
       updated_at: updatedAt,
     };
+  } finally {
+    db.close();
+  }
+}
+
+export function dismissCloseoutCandidate(wiki: Wiki, input: {
+  closeoutId: string;
+  candidateId: string;
+  reason?: string;
+}): { dismissed: number; route_state: CandidateRouteState } {
+  const closeout = requireText(input.closeoutId, 'closeout ID');
+  const candidateId = requireText(input.candidateId, 'candidate ID');
+  readCloseoutCandidate(wiki, closeout, candidateId);
+  const path = ledgerPath(wiki);
+  const db = openDb(path);
+  let existingRoute: CandidateRouteState['route'] = 'wiki';
+  try {
+    ensureCandidateRoutesTable(db);
+    const existing = db.prepare('SELECT route FROM candidate_routes WHERE closeout_id = ? AND candidate_id = ?')
+      .get(closeout, candidateId) as { route?: CandidateRouteState['route'] } | undefined;
+    if (existing?.route) existingRoute = existing.route;
+  } finally {
+    db.close();
+  }
+  const routeState = recordCandidateRoute(wiki, {
+    closeoutId: closeout,
+    candidateId,
+    route: existingRoute,
+    status: 'dismissed',
+    reason: input.reason,
+  });
+  return { dismissed: 1, route_state: routeState };
+}
+
+export function restoreCloseoutCandidate(wiki: Wiki, input: {
+  closeoutId: string;
+  candidateId: string;
+}): { restored: number } {
+  const closeout = requireText(input.closeoutId, 'closeout ID');
+  const candidateId = requireText(input.candidateId, 'candidate ID');
+  readCloseoutCandidate(wiki, closeout, candidateId);
+  const path = ledgerPath(wiki);
+  const db = openDb(path);
+  try {
+    ensureCandidateRoutesTable(db);
+    const res = db.prepare("DELETE FROM candidate_routes WHERE closeout_id = ? AND candidate_id = ? AND status = 'dismissed'")
+      .run(closeout, candidateId);
+    return { restored: Number(res.changes ?? 0) };
   } finally {
     db.close();
   }
@@ -708,10 +772,15 @@ export function readHarvest(wiki: Wiki, project: string, receipt: string) {
     const candidates = JSON.parse(String(row.candidates)) as Candidate[];
     const hasRoutes = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'candidate_routes' AND type = 'table'").get());
     if (hasRoutes) {
-      const routes = db.prepare('SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at FROM candidate_routes WHERE closeout_id = ?')
+      const hasReasonCol = candidateRouteColumns(db).has('reason');
+      const selectCols = hasReasonCol
+        ? 'candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at'
+        : 'candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at';
+      const routes = db.prepare(`SELECT ${selectCols} FROM candidate_routes WHERE closeout_id = ?`)
         .all(id) as Array<{
           candidate_id: string; route: CandidateRouteState['route']; status: CandidateRouteState['status'];
-          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null; updated_at: string;
+          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null;
+          reason?: string | null; updated_at: string;
         }>;
       const routeMap = new Map(routes.map(item => [item.candidate_id, item]));
       for (const candidate of candidates) {
@@ -723,6 +792,7 @@ export function readHarvest(wiki: Wiki, project: string, receipt: string) {
             ...(state.skill_id ? { skill_id: state.skill_id } : {}),
             ...(state.design_task_id ? { design_task_id: state.design_task_id } : {}),
             ...(state.design_receipt_id ? { design_receipt_id: state.design_receipt_id } : {}),
+            ...(state.reason ? { reason: state.reason } : {}),
             updated_at: state.updated_at,
           };
         }

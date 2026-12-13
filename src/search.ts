@@ -239,6 +239,8 @@ export interface UnifiedSearchOptions extends KnowledgeFilters {
   contextScope?: AgentMemoryContextScope;
   constraintLimit?: number;
   constraintBudgetChars?: number;
+  budgetChars?: number;
+  budgetTokens?: number;
   nowMs?: number;
   applyDecay?: boolean;
   trackUsage?: boolean;
@@ -264,8 +266,34 @@ export interface UnifiedCodeHit {
 export type UnifiedSearchHit = (KnowledgeRecord & { score: number }) | UnifiedCodeHit;
 
 export interface UnifiedSearchSources {
-  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties' | 'getUsageSignals' | 'getTelemetryRoot'>>;
+  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties' | 'getUsageSignals' | 'getTelemetryRoot' | 'searchMemoriesByEntities' | 'searchObservations'>>;
   code?: Pick<CodeGraph, 'search'>;
+}
+
+export interface UnifiedContextBudgetSummary {
+  budget_chars: number;
+  used_chars: number;
+  truncated: boolean;
+  omitted_counts: {
+    constraints: number;
+    references: number;
+    episodic: number;
+    code: number;
+  };
+}
+
+export interface UnifiedObservationHit {
+  id: string;
+  topic: string;
+  title: string;
+  summary: string;
+  proof_count: number;
+  source_memory_ids: string[];
+  entities: string[];
+  confidence: 'high' | 'medium' | 'low' | 'contested';
+  has_conflicts: boolean;
+  scope: 'project' | 'global';
+  updated_at: string;
 }
 
 export interface UnifiedMergedResults {
@@ -289,7 +317,9 @@ export interface UnifiedContextResults {
   constraints_notice?: string;
   references: Array<KnowledgeRecord & { score: number }>;
   episodic: Array<KnowledgeRecord & { score: number }>;
+  observations?: UnifiedObservationHit[];
   code: UnifiedCodeHit[];
+  context_budget?: UnifiedContextBudgetSummary;
 }
 
 export function parseSearchFrom(value: string | readonly UnifiedSearchSource[] = 'all'): UnifiedSearchSource[] {
@@ -401,7 +431,102 @@ function applyConstraintBudget<T extends { id: string; title: string; content: s
     kept.push(item);
     usedChars = nextChars;
   }
-  return { kept, omitted };
+  return { kept, omitted, usedChars };
+}
+
+function estimateContextItemChars(item: { content: string; snippet?: string; title?: string }): number {
+  const body = item.content.trim().length <= 300 ? item.content.trim() : (item.snippet?.trim() || item.content.slice(0, 160));
+  return body.length + (item.title?.length ?? 0) + 48;
+}
+
+function applyUnifiedContextBudget(params: {
+  totalBudgetChars: number;
+  constraintsUsedChars: number;
+  constraintsOmittedCount: number;
+  references: Array<KnowledgeRecord & { score: number }>;
+  episodic: Array<KnowledgeRecord & { score: number }>;
+  code: UnifiedCodeHit[];
+}): {
+  references: Array<KnowledgeRecord & { score: number }>;
+  episodic: Array<KnowledgeRecord & { score: number }>;
+  code: UnifiedCodeHit[];
+  budget: UnifiedContextBudgetSummary;
+} {
+  const { totalBudgetChars, constraintsUsedChars, constraintsOmittedCount } = params;
+  const remaining = Math.max(0, totalBudgetChars - constraintsUsedChars);
+  let used = 0;
+
+  type BucketName = 'references' | 'episodic' | 'code';
+  const kept = {
+    references: [] as Array<KnowledgeRecord & { score: number }>,
+    episodic: [] as Array<KnowledgeRecord & { score: number }>,
+    code: [] as UnifiedCodeHit[],
+  };
+  const keptIndices = {
+    references: new Set<number>(),
+    episodic: new Set<number>(),
+    code: new Set<number>(),
+  };
+
+  // 先为每个非空桶保障至多 1 条最高分条目，避免单一长段落饿死其他来源。
+  const tryTake = (bucket: BucketName, index: number, forceFirst = false): boolean => {
+    if (keptIndices[bucket].has(index)) return false;
+    const item = params[bucket][index];
+    if (!item) return false;
+    const cost = estimateContextItemChars(item);
+    if (!forceFirst && used + cost > remaining) return false;
+    keptIndices[bucket].add(index);
+    (kept[bucket] as unknown[]).push(item);
+    used += cost;
+    return true;
+  };
+
+  for (const bucket of ['references', 'episodic', 'code'] as const) {
+    if (params[bucket].length > 0 && remaining > 0) {
+      const anyKept = kept.references.length + kept.episodic.length + kept.code.length > 0;
+      tryTake(bucket, 0, !anyKept && constraintsUsedChars === 0);
+    }
+  }
+
+  // 剩余预算按跨桶相关得分降序贪心填充。
+  const pool: Array<{ bucket: BucketName; index: number; score: number }> = [];
+  for (const bucket of ['references', 'episodic', 'code'] as const) {
+    params[bucket].forEach((item, index) => {
+      if (!keptIndices[bucket].has(index)) {
+        pool.push({ bucket, index, score: item.score });
+      }
+    });
+  }
+  pool.sort((a, b) => b.score - a.score || a.index - b.index);
+  for (const entry of pool) {
+    if (used >= remaining) break;
+    tryTake(entry.bucket, entry.index, false);
+  }
+
+  // 保持各桶内原始排序次序。
+  const orderedRefs = params.references.filter((_, idx) => keptIndices.references.has(idx));
+  const orderedEpisodic = params.episodic.filter((_, idx) => keptIndices.episodic.has(idx));
+  const orderedCode = params.code.filter((_, idx) => keptIndices.code.has(idx));
+  const omittedRefs = params.references.length - orderedRefs.length;
+  const omittedEpisodic = params.episodic.length - orderedEpisodic.length;
+  const omittedCode = params.code.length - orderedCode.length;
+
+  return {
+    references: orderedRefs,
+    episodic: orderedEpisodic,
+    code: orderedCode,
+    budget: {
+      budget_chars: totalBudgetChars,
+      used_chars: constraintsUsedChars + used,
+      truncated: constraintsOmittedCount > 0 || omittedRefs > 0 || omittedEpisodic > 0 || omittedCode > 0,
+      omitted_counts: {
+        constraints: constraintsOmittedCount,
+        references: omittedRefs,
+        episodic: omittedEpisodic,
+        code: omittedCode,
+      },
+    },
+  };
 }
 
 /**
@@ -465,16 +590,20 @@ export async function unifiedSearch(
         : knowledgeKinds;
   const {
     from: _from, mode: _mode, memorySession, preferredMemoryTypes, contextScope,
-    constraintLimit, constraintBudgetChars, nowMs, applyDecay, trackUsage, explore,
+    constraintLimit, constraintBudgetChars, budgetChars, budgetTokens, nowMs, applyDecay, trackUsage, explore,
     ...knowledgeOptions
   } = options;
   const maxConstraints = constraintLimit ?? DEFAULT_MAX_CONTEXT_CONSTRAINTS;
   const maxConstraintChars = constraintBudgetChars ?? DEFAULT_MAX_CONTEXT_CONSTRAINT_CHARS;
+  const resolvedBudgetChars = budgetChars ?? (budgetTokens !== undefined ? Math.floor(budgetTokens * 3.5) : undefined);
   if (!Number.isInteger(maxConstraints) || maxConstraints < 1) {
     throw new InputError('constraintLimit must be a positive integer');
   }
   if (!Number.isInteger(maxConstraintChars) || maxConstraintChars < 1) {
     throw new InputError('constraintBudgetChars must be a positive integer');
+  }
+  if (resolvedBudgetChars !== undefined && (!Number.isInteger(resolvedBudgetChars) || resolvedBudgetChars < 1)) {
+    throw new InputError('budgetChars/budgetTokens must be a positive integer');
   }
   const candidateCount = Math.max(100, offset + limit + 1);
   const readKnowledge = async (kind: KnowledgeKind): Promise<UnifiedSearchHit[]> => {
@@ -540,6 +669,36 @@ export async function unifiedSearch(
     Promise.all(kinds.map(readKnowledge)),
     readCode(),
   ]);
+  // CodeGraph -> Memory 实体桥接：将命中代码的文件路径与符号名直接锚定到记忆图，召回关联历史经验。
+  const codeBridgedMemories: UnifiedSearchHit[] = [];
+  if (
+    code.length > 0 &&
+    from.includes('kb') &&
+    sources.kb?.searchMemoriesByEntities &&
+    (!options.kind || options.kind === 'episodic') &&
+    options.withinFuzzyId === undefined
+  ) {
+    const codeEntities = [...new Set(code.slice(0, 6).flatMap(hit => [hit.path, hit.title]).filter(Boolean))];
+    if (codeEntities.length > 0) {
+      const bridged = sources.kb.searchMemoriesByEntities(codeEntities, {
+        scope,
+        limit: Math.max(limit, 10),
+        type: knowledgeOptions.type,
+        scene: knowledgeOptions.scene ?? knowledgeOptions.task,
+        session: mode === 'context' ? memorySession : (memorySession ?? knowledgeOptions.session),
+        tier: knowledgeOptions.tier,
+        recordKind: knowledgeOptions.recordKind,
+        topic: knowledgeOptions.topic,
+        tag: knowledgeOptions.tag,
+        occurredAfter: knowledgeOptions.occurredAfter,
+        occurredBefore: knowledgeOptions.occurredBefore,
+        graphHops: knowledgeOptions.graphHops ?? knowledgeOptions.hop ?? 1,
+        nowMs,
+        applyDecay,
+      });
+      codeBridgedMemories.push(...bridged);
+    }
+  }
   const needSignals = from.includes('kb') && (applyDecay !== false || explore !== false);
   const usageSignals = needSignals && sources.kb?.getUsageSignals
     ? sources.kb.getUsageSignals(scope)
@@ -547,7 +706,10 @@ export async function unifiedSearch(
   const feedbackPenalties = applyDecay !== false && from.includes('kb')
     ? usageSignals?.penalties ?? sources.kb?.getFeedbackPenalties?.(scope) ?? new Map<string, number>()
     : new Map<string, number>();
-  const merged = fuseSearchLists([...knowledgeLists, code], text, feedbackPenalties);
+  const fusionLists = codeBridgedMemories.length > 0
+    ? [...knowledgeLists, codeBridgedMemories, code]
+    : [...knowledgeLists, code];
+  const merged = fuseSearchLists(fusionLists, text, feedbackPenalties);
   const hitCounts = explore !== false && from.includes('kb')
     ? usageSignals?.hitCounts ?? sources.kb?.getSearchHitCounts?.(scope)
     : undefined;
@@ -620,24 +782,45 @@ export async function unifiedSearch(
   const allConstraints = from.includes('kb') && sources.kb && (!options.kind || options.kind === 'constraint')
     ? uniqueProjectFirst(sources.kb.constraints(constraintOptions))
     : [];
-  const { kept: constraints, omitted } = applyConstraintBudget(allConstraints, maxConstraints, maxConstraintChars);
+  const effectiveConstraintBudget = resolvedBudgetChars !== undefined
+    ? Math.min(maxConstraintChars, Math.max(400, Math.floor(resolvedBudgetChars * 0.45)))
+    : maxConstraintChars;
+  const { kept: constraints, omitted, usedChars: constraintsUsedChars } = applyConstraintBudget(
+    allConstraints, maxConstraints, effectiveConstraintBudget,
+  );
   const rawReferences = merged.filter((hit): hit is KnowledgeRecord & { score: number } => hit.source === 'kb' && hit.kind === 'reference');
   const rawEpisodic = merged.filter((hit): hit is KnowledgeRecord & { score: number } => hit.source === 'kb' && hit.kind === 'episodic');
-  const references = (hitCounts?.size
+  const rankedReferences = (hitCounts?.size
     ? applyBoundedExploration(rawReferences, {
         limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
         minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
         isEligible: isExploreEligible,
       })
     : rawReferences).slice(0, limit);
-  const episodic = (hitCounts?.size
+  const rankedEpisodic = (hitCounts?.size
     ? applyBoundedExploration(rawEpisodic, {
         limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
         minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
         isEligible: isExploreEligible,
       })
     : rawEpisodic).slice(0, limit);
-  const codeHits = merged.filter((hit): hit is UnifiedCodeHit => hit.source === 'code').slice(0, limit);
+  const rankedCodeHits = merged.filter((hit): hit is UnifiedCodeHit => hit.source === 'code').slice(0, limit);
+  const budgeted = resolvedBudgetChars !== undefined
+    ? applyUnifiedContextBudget({
+        totalBudgetChars: resolvedBudgetChars,
+        constraintsUsedChars,
+        constraintsOmittedCount: omitted.length,
+        references: rankedReferences,
+        episodic: rankedEpisodic,
+        code: rankedCodeHits,
+      })
+    : undefined;
+  const references = budgeted ? budgeted.references : rankedReferences;
+  const episodic = budgeted ? budgeted.episodic : rankedEpisodic;
+  const codeHits = budgeted ? budgeted.code : rankedCodeHits;
+  const observations = from.includes('kb') && sources.kb?.searchObservations && (!options.kind || options.kind === 'episodic')
+    ? sources.kb.searchObservations(text, { scope, limit: Math.min(limit, 3) })
+    : [];
   recordKbHits([
     ...constraints.map(hit => ({ ...hit, score: 1 })),
     ...references,
@@ -672,6 +855,8 @@ export async function unifiedSearch(
     } : {}),
     references,
     episodic,
+    ...(observations.length > 0 ? { observations } : {}),
     code: codeHits,
+    ...(budgeted ? { context_budget: budgeted.budget } : {}),
   };
 }

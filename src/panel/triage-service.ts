@@ -7,9 +7,11 @@ import {
   requireText,
 } from '../common.js';
 import {
+  dismissCloseoutCandidate,
   publishReference,
   readCloseoutCandidate,
   recordCandidateRoute,
+  restoreCloseoutCandidate,
   type CandidateRouteState,
 } from '../closeout.js';
 import { lintKnowledge } from '../knowledge-lint.js';
@@ -21,7 +23,9 @@ import {
   type MemoryConfigScope,
 } from '../memory-config.js';
 import {
+  dismissMemoryHookJobs,
   readMemoryHookJobs,
+  restoreMemoryHookJobs,
   retryMemoryHookJobs,
   startMemoryHookWorker,
 } from '../memory-hook-jobs.js';
@@ -71,15 +75,23 @@ function readRecentHarvests(wikiRoot: string): PanelTriageDto['harvests'] {
     }>;
     const defaultProjectId = nativeCloseoutProject(wikiRoot);
     const hasRoutes = Boolean(db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'candidate_routes' AND type = 'table'").get());
+    const routeCols = hasRoutes
+      ? new Set((db.prepare('PRAGMA table_info(candidate_routes)').all() as Array<{ name: string }>).map(c => c.name))
+      : new Set<string>();
     const routeStmt = hasRoutes
-      ? db.prepare('SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at FROM candidate_routes WHERE closeout_id = ?')
+      ? db.prepare(
+        routeCols.has('reason')
+          ? 'SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, reason, updated_at FROM candidate_routes WHERE closeout_id = ?'
+          : 'SELECT candidate_id, route, status, skill_id, design_task_id, design_receipt_id, updated_at FROM candidate_routes WHERE closeout_id = ?',
+      )
       : undefined;
     return rows.map(row => {
       const candidates = JSON.parse(String(row.candidates)) as Array<Record<string, unknown> & { id?: string }>;
       if (routeStmt) {
         const routes = routeStmt.all(row.id) as Array<{
           candidate_id: string; route: CandidateRouteState['route']; status: CandidateRouteState['status'];
-          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null; updated_at: string;
+          skill_id: string | null; design_task_id: string | null; design_receipt_id: string | null;
+          reason?: string | null; updated_at: string;
         }>;
         const byId = new Map(routes.map(item => [item.candidate_id, item]));
         for (const candidate of candidates) {
@@ -91,6 +103,7 @@ function readRecentHarvests(wikiRoot: string): PanelTriageDto['harvests'] {
               ...(state.skill_id ? { skill_id: state.skill_id } : {}),
               ...(state.design_task_id ? { design_task_id: state.design_task_id } : {}),
               ...(state.design_receipt_id ? { design_receipt_id: state.design_receipt_id } : {}),
+              ...(state.reason ? { reason: state.reason } : {}),
               updated_at: state.updated_at,
             };
           }
@@ -232,6 +245,21 @@ export class PanelTriageService {
     return { retried };
   }
 
+  async dismissHookJobs(id?: string, workspace?: string) {
+    const root = this.manager.resolveWorkspace(workspace);
+    const dismissed = await dismissMemoryHookJobs(root, id);
+    return { dismissed };
+  }
+
+  async restoreHookJobs(id?: string, workspace?: string) {
+    const root = this.manager.resolveWorkspace(workspace);
+    const restored = await restoreMemoryHookJobs(root, id);
+    if (restored > 0) {
+      await startMemoryHookWorker(root);
+    }
+    return { restored };
+  }
+
   publishCandidate(
     input: { closeoutId: string; candidateId: string; title: string; entry?: string; scope?: 'project' | 'global' },
     workspace?: string,
@@ -261,6 +289,7 @@ export class PanelTriageService {
       skillId?: string;
       designTaskId?: string;
       designReceiptId?: string;
+      reason?: string;
       scope?: 'project' | 'global';
     },
     workspace?: string,
@@ -281,6 +310,42 @@ export class PanelTriageService {
         skillId: input.skillId,
         designTaskId: input.designTaskId,
         designReceiptId: input.designReceiptId,
+        reason: input.reason,
+      });
+    } finally {
+      ctx.close();
+    }
+  }
+
+  dismissCandidate(
+    input: { closeoutId: string; candidateId: string; reason?: string; scope?: 'project' | 'global' },
+    workspace?: string,
+  ) {
+    const scope = input.scope ?? 'project';
+    const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
+    try {
+      const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
+      return dismissCloseoutCandidate(wiki, {
+        closeoutId: input.closeoutId,
+        candidateId: input.candidateId,
+        reason: input.reason,
+      });
+    } finally {
+      ctx.close();
+    }
+  }
+
+  restoreCandidate(
+    input: { closeoutId: string; candidateId: string; scope?: 'project' | 'global' },
+    workspace?: string,
+  ) {
+    const scope = input.scope ?? 'project';
+    const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
+    try {
+      const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
+      return restoreCloseoutCandidate(wiki, {
+        closeoutId: input.closeoutId,
+        candidateId: input.candidateId,
       });
     } finally {
       ctx.close();

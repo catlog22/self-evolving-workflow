@@ -15,6 +15,18 @@ export type UsageEventType = 'hit' | 'read' | 'feedback';
 export type ConflictStatus = 'open' | 'contested' | 'resolved_superseded' | 'resolved_merged' | 'dismissed';
 export type LineageRelation = 'supersedes' | 'merges' | 'splits' | 'promotes_to' | 'consolidates' | 'promotes_tier';
 
+/** 统一规范化血缘目标引用：区分 Wiki `entries/*` 与 Episodic（去除 `memory:`/`episodic:` 前缀与 `@version` 后缀）。 */
+export function normalizeLineageRef(raw: string): { id: string; kind: 'wiki' | 'memory' } {
+  const trimmed = raw.trim();
+  if (trimmed.startsWith('entries/')) return { id: trimmed, kind: 'wiki' };
+  const prefixed = /^(?:memory|episodic):(.+)$/.exec(trimmed);
+  if (prefixed) {
+    const stripped = prefixed[1]!.trim().replace(/@\d+$/, '');
+    return { id: stripped || trimmed, kind: 'memory' };
+  }
+  return { id: trimmed, kind: 'memory' };
+}
+
 export interface QueryReturnedItem {
   id: string;
   raw_id: string;
@@ -1090,9 +1102,14 @@ export function computeKnowledgeAnalytics(options: {
     }
   }
 
-  const promotedMemoryIds = new Set(
-    allLineage.filter(edge => edge.relation === 'promotes_to' && edge.from_kind === 'memory').map(edge => edge.from_id),
-  );
+  const promotedMemoryIds = new Set<string>();
+  for (const edge of allLineage) {
+    if (edge.relation === 'promotes_to' && edge.from_kind === 'memory') {
+      promotedMemoryIds.add(normalizeLineageRef(edge.from_id).id);
+    } else if ((edge.relation === 'merges' || edge.relation === 'supersedes') && edge.to_kind === 'memory') {
+      promotedMemoryIds.add(normalizeLineageRef(edge.to_id).id);
+    }
+  }
 
   const itemEntries: KnowledgeAnalyticsReport['items']['hotspots'] = [];
   const promotionCandidates: KnowledgeAnalyticsReport['items']['promotion_candidates'] = [];
@@ -1128,6 +1145,13 @@ export function computeKnowledgeAnalytics(options: {
       const usageMap = layer.wiki.getUsageMap();
       for (const page of readWikiPages(layer.wiki.root)) {
         if (page.entry?.status === 'deprecated') continue;
+        // 同步活跃 Wiki frontmatter 的晋升/合并/替换引用作为兜底，防止 telemetry.db 重建或跨层更新后重复提示。
+        for (const list of [page.entry?.promotedFrom, page.entry?.mergedFrom, page.entry?.supersedes]) {
+          for (const raw of list ?? []) {
+            const ref = normalizeLineageRef(raw);
+            if (ref.kind === 'memory') promotedMemoryIds.add(ref.id);
+          }
+        }
         const kind: KnowledgeDecayKind = page.entry?.mode ?? 'reference';
         const base = usageMap.get(page.id);
         const u = combineUsage('wiki', layer.scope, page.id, base);
@@ -1168,6 +1192,9 @@ export function computeKnowledgeAnalytics(options: {
         }
       }
     }
+  }
+
+  for (const layer of options.layers) {
     if (layer.memory) {
       const usageMap = layer.memory.getUsageMap();
       for (const mem of listAllMemories(layer)) {
@@ -1198,7 +1225,8 @@ export function computeKnowledgeAnalytics(options: {
           freshness: Number(freshness.toFixed(4)),
           top_queries: u.topQueries,
         });
-        if (!promotedMemoryIds.has(mem.id) && !mem.supersededBy &&
+        const onlyNegativeFeedback = (u.conflictCount > 0 || u.ineffectiveCount > 0) && u.helpfulTotal === 0;
+        if (mem.recordKind !== 'fuzzy' && !promotedMemoryIds.has(mem.id) && !mem.supersededBy && !onlyNegativeFeedback &&
             (u.searchHits >= 2 || u.readCount >= 2 || u.helpfulTotal >= 1)) {
           promotionCandidates.push({
             id: mem.id,
@@ -1375,8 +1403,12 @@ export function renderKbAnalyticsCompact(report: KnowledgeAnalyticsReport): stri
   }
   if (report.items.promotion_candidates.length) {
     lines.push('', '[promotion_candidates]');
+    lines.push('hint: creating a new Wiki or updating/merging into an existing Wiki to absorb candidates MUST include promoted_from: ["memory:<id>"].');
     for (const item of report.items.promotion_candidates.slice(0, 10)) {
       lines.push(`- ${item.id} (${item.type}) | hits=${item.search_hits}, reads=${item.read_count}, +${item.helpful_count} | ${item.snippet}`);
+    }
+    if (report.items.promotion_candidates.length > 10) {
+      lines.push(`... (+${report.items.promotion_candidates.length - 10} more; run kb analytics without --format compact or raise --limit to inspect all)`);
     }
   }
   if (report.conflicts.items.length) {

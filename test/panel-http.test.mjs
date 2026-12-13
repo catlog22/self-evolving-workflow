@@ -62,7 +62,8 @@ test('createPanelServer enforces loopback host, token, origin, sec-fetch-site, a
   assert.match(htmlRes.headers.get('content-security-policy') ?? '', /default-src 'none'/);
   const html = await htmlRes.text();
   assert.ok(html.includes(`<meta name="evolve-token" content="${started.token}"`), 'Missing injected evolve-token meta');
-  assert.ok(html.includes('<div id="root"></div>'), 'Missing SPA mount root');
+  assert.ok(html.includes('id="evolve-workbench"'), 'Missing Evolve Studio workbench root');
+  assert.ok(html.includes('id="tabs"'), 'Missing navigation tabs container');
   assert.doesNotMatch(html, /https?:\/\/(?:cdn|unpkg|fonts)/i, 'Compiled HTML must not reference external CDNs');
 
   // 2. Rejects missing or wrong token
@@ -779,4 +780,302 @@ test('POST /api/v1/hook-jobs/retry re-queues failed hook jobs and starts the bac
   });
   assert.equal(noopRes.status, 200);
   assert.equal(noopRes.body.retried, 0);
+});
+
+test('studio API supports workflow progress, safe run-file reads, prefs, file resolution, and read-only translation', async t => {
+  const { createServer } = await import('node:http');
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+
+  // Prepare mock workflow plan + execute run artifacts
+  const planOut = join(root, '.evolve', 'runs', 'wf-prog-1', 'run-001', 'outputs');
+  const execOut = join(root, '.evolve', 'runs', 'wf-prog-1', 'run-002', 'outputs');
+  const execSum = join(root, '.evolve', 'runs', 'wf-prog-1', 'run-002', 'evidence', 'summaries');
+  mkdirSync(join(planOut, 'tasks'), { recursive: true });
+  mkdirSync(execOut, { recursive: true });
+  mkdirSync(execSum, { recursive: true });
+  writeFileSync(join(planOut, 'waves.json'), JSON.stringify({
+    waves: [
+      { id: 'wave-1', order: 1, name: 'Wave 1', task_ids: ['T1', 'T2'] },
+    ],
+  }), 'utf8');
+  writeFileSync(join(planOut, 'tasks', 'T1.json'), JSON.stringify({ id: 'T1', title: 'Build core', files: ['src/core.ts'] }), 'utf8');
+  writeFileSync(join(planOut, 'tasks', 'T2.json'), JSON.stringify({ id: 'T2', title: 'Add tests', depends_on: ['T1'], files: ['test/core.test.mjs'] }), 'utf8');
+  writeFileSync(join(execOut, 'task-results.json'), JSON.stringify({ tasks: [{ id: 'T1', status: 'completed' }] }), 'utf8');
+  writeFileSync(join(execSum, 'T1.md'), '# T1 Evidence\nDone.\n', 'utf8');
+  writeFileSync(join(root, 'README.md'), '# Demo Workspace\n', 'utf8');
+
+  // Mock LLM endpoint for read-only translation
+  let translateCalls = 0;
+  const mockLlm = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      translateCalls += 1;
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: '<think>reasoning</think># 演示工作区' } }],
+      }));
+    });
+  });
+  await new Promise(resolve => mockLlm.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => mockLlm.close(() => resolve())));
+  const llmPort = mockLlm.address().port;
+
+  mkdirSync(join(root, '.evolve'), { recursive: true });
+  writeFileSync(join(root, '.evolve', 'config.json'), JSON.stringify({
+    baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+    model: 'translate-model',
+    apiKey: 'sk-translate-secret',
+  }), 'utf8');
+
+  const server = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  // 1. Studio status
+  const st = await apiJson(url, token, '/api/v1/studio/status');
+  assert.equal(st.status, 200);
+  assert.equal(st.body.state, 'connected');
+  assert.ok(st.body.capabilities.includes('workflow-progress'));
+
+  // 2. Workflow execution progress
+  const prog = await apiJson(url, token, '/api/v1/studio/workflow-progress', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'wf-prog-1' }),
+  });
+  assert.equal(prog.status, 200, prog.raw);
+  assert.equal(prog.body.available, true);
+  assert.equal(prog.body.totalTasks, 2);
+  assert.equal(prog.body.completedTasks, 1);
+  assert.equal(prog.body.waves[0].tasks[0].status, 'completed');
+  assert.equal(prog.body.waves[0].tasks[0].summaryPath, 'evidence/summaries/T1.md');
+
+  // 3. Safe run-file read + traversal guard
+  const runFile = await apiJson(url, token, '/api/v1/studio/run-file', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'wf-prog-1', runId: 'run-002', relativePath: 'evidence/summaries/T1.md' }),
+  });
+  assert.equal(runFile.status, 200);
+  assert.equal(runFile.body.found, true);
+  assert.match(runFile.body.content, /T1 Evidence/);
+
+  const badRunFile = await apiJson(url, token, '/api/v1/studio/run-file', {
+    method: 'POST',
+    body: JSON.stringify({ sessionId: 'wf-prog-1', runId: 'run-002', relativePath: '../../../secret.txt' }),
+  });
+  assert.equal(badRunFile.status, 200);
+  assert.equal(badRunFile.body.found, false);
+
+  // 4. Resolve workspace file + strip line anchor + reject escape
+  const resolved = await apiJson(url, token, '/api/v1/studio/resolve-file', {
+    method: 'POST',
+    body: JSON.stringify({ path: 'README.md#L1' }),
+  });
+  assert.equal(resolved.status, 200);
+  assert.equal(resolved.body.ok, true);
+  assert.equal(resolved.body.line, 1);
+  assert.match(resolved.body.fileUri, /^file:\/\//);
+
+  // 5. Read-only translation strips <think> and caches repeat calls
+  const tr1 = await apiJson(url, token, '/api/v1/studio/translate', {
+    method: 'POST',
+    body: JSON.stringify({ text: '# Demo Workspace', targetLang: 'zh-CN', title: 'README.md' }),
+  });
+  assert.equal(tr1.status, 200);
+  assert.equal(tr1.body.translated, true);
+  assert.equal(tr1.body.text, '# 演示工作区');
+  assert.equal(tr1.body.cached, false);
+
+  const tr2 = await apiJson(url, token, '/api/v1/studio/translate', {
+    method: 'POST',
+    body: JSON.stringify({ text: '# Demo Workspace', targetLang: 'zh-CN', title: 'README.md' }),
+  });
+  assert.equal(tr2.body.cached, true);
+  assert.equal(translateCalls, 1);
+});
+
+test('panel HTTP API supports hook-jobs and harvest candidates dismiss/restore lifecycle', async t => {
+  const { createServer } = await import('node:http');
+  const { createHash } = await import('node:crypto');
+  const { memoryHookJobsPath, readMemoryHookJobs } = await import('../dist/memory-hook-jobs.js');
+
+  const root = await tempDir(t);
+  const globalRoot = await tempDir(t);
+  mkdirSync(join(root, '.evolve'), { recursive: true });
+
+  // Mock OpenAI-compatible endpoint so the worker triggered by restore drains cleanly
+  const mockLlm = createServer((req, res) => {
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({
+        choices: [{ message: { content: '[]' } }],
+      }));
+    });
+  });
+  await new Promise(resolve => mockLlm.listen(0, '127.0.0.1', resolve));
+  t.after(() => new Promise(resolve => mockLlm.close(() => resolve())));
+  const llmPort = mockLlm.address().port;
+  writeFileSync(join(root, '.evolve', 'config.json'), JSON.stringify({
+    baseUrl: `http://127.0.0.1:${llmPort}/v1`,
+    model: 'test-model',
+    apiKey: 'test-key',
+  }), 'utf8');
+
+  // Seed 2 failed hook jobs with valid transcripts
+  const jobsDir = memoryHookJobsPath(root);
+  mkdirSync(jobsDir, { recursive: true });
+  const jobId1 = createHash('sha256').update(JSON.stringify([root, 'codex', 'dismiss-s1'])).digest('hex');
+  const jobId2 = createHash('sha256').update(JSON.stringify([root, 'claude', 'dismiss-s2'])).digest('hex');
+  for (const [id, host, session] of [[jobId1, 'codex', 'dismiss-s1'], [jobId2, 'claude', 'dismiss-s2']]) {
+    const transcriptPath = join(root, `${session}.jsonl`);
+    writeFileSync(transcriptPath, JSON.stringify({
+      type: 'event_msg',
+      timestamp: '2026-12-10T00:00:00.000Z',
+      payload: { type: 'user_message', message: `Transcript for ${session}` },
+    }) + '\n', 'utf8');
+    writeFileSync(join(jobsDir, `${id}.json`), JSON.stringify({
+      schema_version: 'memory-hook-job/1.0',
+      id,
+      root,
+      host,
+      session,
+      transcript_path: transcriptPath,
+      event: { session_id: session, transcript_path: transcriptPath },
+      fingerprint: 'a'.repeat(64),
+      generation: 1,
+      state: 'failed',
+      attempts: 1,
+      created_at: '2026-12-10T00:00:00.000Z',
+      updated_at: '2026-12-10T00:00:00.000Z',
+      last_error: 'Simulated failure',
+    }), 'utf8');
+  }
+
+  // Seed 1 closeout with 2 harvest candidates (testing legacy DB without reason column migration)
+  const closeoutId = createHash('sha256').update('cl-dismiss-1').digest('hex');
+  const candA = createHash('sha256').update('cand-a').digest('hex');
+  const candB = createHash('sha256').update('cand-b').digest('hex');
+  const db = new DatabaseSync(join(root, '.evolve', 'closeout.db'));
+  try {
+    db.exec(`CREATE TABLE closeouts (
+      id TEXT PRIMARY KEY,
+      payload_hash TEXT NOT NULL,
+      candidates TEXT NOT NULL,
+      session_id TEXT
+    )`);
+    db.exec(`CREATE TABLE candidate_routes (
+      closeout_id TEXT NOT NULL,
+      candidate_id TEXT NOT NULL,
+      route TEXT NOT NULL,
+      status TEXT NOT NULL,
+      skill_id TEXT,
+      design_task_id TEXT,
+      design_receipt_id TEXT,
+      updated_at TEXT NOT NULL,
+      PRIMARY KEY (closeout_id, candidate_id)
+    )`);
+    db.prepare('INSERT INTO closeouts (id, payload_hash, candidates, session_id) VALUES (?, ?, ?, ?)')
+      .run(closeoutId, 'h1', JSON.stringify([
+        { id: candA, content: 'Noise candidate A', sources: ['s1'], matched_entry: null },
+        { id: candB, content: 'Noise candidate B', sources: ['s1'], matched_entry: null },
+      ]), 'sess-1');
+  } finally {
+    db.close();
+  }
+
+  const server = createPanelServer(root, { host: '127.0.0.1', port: 0, globalRoot });
+  t.after(() => server.close());
+  const { url, token } = await server.start();
+
+  // Capabilities advertise both dismiss features
+  const health = await apiJson(url, token, '/api/v1/health');
+  assert.ok(health.body.capabilities.includes('hook-jobs-dismiss'));
+  assert.ok(health.body.capabilities.includes('candidates-dismiss'));
+
+  // 1. Dismiss single hook job, then bulk dismiss remaining
+  const d1 = await apiJson(url, token, '/api/v1/hook-jobs/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ id: jobId1 }),
+  });
+  assert.equal(d1.status, 200, d1.raw);
+  assert.equal(d1.body.dismissed, 1);
+
+  const dAll = await apiJson(url, token, '/api/v1/hook-jobs/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({}),
+  });
+  assert.equal(dAll.status, 200, dAll.raw);
+  assert.equal(dAll.body.dismissed, 1);
+  assert.ok(readMemoryHookJobs(root).every(j => j.state === 'dismissed'));
+
+  // Restore single hook job and wait for background worker to drain cleanly
+  const r1 = await apiJson(url, token, '/api/v1/hook-jobs/restore', {
+    method: 'POST',
+    body: JSON.stringify({ id: jobId1 }),
+  });
+  assert.equal(r1.status, 200, r1.raw);
+  assert.equal(r1.body.restored, 1);
+
+  const deadline = Date.now() + 15_000;
+  let restoredJob;
+  while (Date.now() < deadline) {
+    const job = readMemoryHookJobs(root).find(j => j.id === jobId1);
+    if (job && (job.state === 'done' || (job.state === 'failed' && job.attempts > 1))) {
+      restoredJob = job;
+      break;
+    }
+    await new Promise(resolve => setTimeout(resolve, 100));
+  }
+  assert.ok(restoredJob, 'Restored hook job should be drained by background worker');
+  assert.equal(restoredJob.state, 'done', restoredJob.last_error);
+  assert.equal(readMemoryHookJobs(root).find(j => j.id === jobId2)?.state, 'dismissed');
+
+  // 2. Reject invalid non-hex candidate IDs
+  const badCand = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId: 'bad-id', candidateId: 'also-bad' }),
+  });
+  assert.equal(badCand.status, 400);
+
+  // 3. Dismiss candidate directly + via route with reason -> visible in /api/v1/triage -> restore
+  const cd1 = await apiJson(url, token, '/api/v1/candidates/dismiss', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: candA, reason: 'duplicate noise' }),
+  });
+  assert.equal(cd1.status, 200, cd1.raw);
+  assert.equal(cd1.body.dismissed, 1);
+  assert.equal(cd1.body.route_state.status, 'dismissed');
+  assert.equal(cd1.body.route_state.reason, 'duplicate noise');
+
+  const cr2 = await apiJson(url, token, '/api/v1/candidates/route', {
+    method: 'POST',
+    body: JSON.stringify({
+      closeoutId,
+      candidateId: candB,
+      route: 'wiki',
+      status: 'dismissed',
+      reason: 'out of scope',
+    }),
+  });
+  assert.equal(cr2.status, 200, cr2.raw);
+  assert.equal(cr2.body.status, 'dismissed');
+  assert.equal(cr2.body.reason, 'out of scope');
+
+  const triageBefore = await apiJson(url, token, '/api/v1/triage');
+  const candsBefore = triageBefore.body.harvests[0].candidates;
+  assert.equal(candsBefore.find(c => c.id === candA).route_state.status, 'dismissed');
+  assert.equal(candsBefore.find(c => c.id === candA).route_state.reason, 'duplicate noise');
+  assert.equal(candsBefore.find(c => c.id === candB).route_state.reason, 'out of scope');
+
+  const crRestore = await apiJson(url, token, '/api/v1/candidates/restore', {
+    method: 'POST',
+    body: JSON.stringify({ closeoutId, candidateId: candA }),
+  });
+  assert.equal(crRestore.status, 200, crRestore.raw);
+  assert.equal(crRestore.body.restored, 1);
+
+  const triageAfter = await apiJson(url, token, '/api/v1/triage');
+  const candAAfter = triageAfter.body.harvests[0].candidates.find(c => c.id === candA);
+  assert.equal(candAAfter.route_state, undefined);
 });

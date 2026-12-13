@@ -9,7 +9,7 @@ import {
   type RawCodeGraphItem,
 } from '../search-format.js';
 import { unifiedSearch } from '../search.js';
-import type { KnowledgeCliEnv } from './context.js';
+import { numberOption, type KnowledgeCliEnv } from './context.js';
 
 function buildQueryItemsForContext(
   result: Awaited<ReturnType<typeof unifiedSearch>> & { mode: 'context' },
@@ -100,6 +100,8 @@ export async function handleUnifiedSearchCommand(env: KnowledgeCliEnv): Promise<
     ...filters,
     repository: useKb || contextValues.repositoryExplicit ? filters.repository : undefined,
     from, mode, preferredMemoryTypes,
+    budgetChars: numberOption(values['budget-chars'], 'budget-chars'),
+    budgetTokens: numberOption(values['budget-tokens'], 'budget-tokens'),
     session: mode === 'context' ? undefined : filters.session,
     memorySession: typeof values['memory-session'] === 'string' ? values['memory-session'] : undefined,
     contextScope: {

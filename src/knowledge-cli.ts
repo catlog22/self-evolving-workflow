@@ -114,6 +114,8 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
     tier, recordKind, topic: values.topic, tag: tagList?.[0],
     withinFuzzyId: values.within, expandFuzzy: Boolean(values['expand-fuzzy']),
     includeMembers: Boolean(values.members),
+    occurredAfter: typeof values['occurred-after'] === 'string' ? values['occurred-after'] : undefined,
+    occurredBefore: typeof values['occurred-before'] === 'string' ? values['occurred-before'] : undefined,
     limit, page, hop, knowledgeReads, fromSearchId: values['from-search'],
     telemetrySession: values.session,
   };
