@@ -676,13 +676,21 @@ export function listConflicts(
   });
 }
 
-/** 将 `kb lint` 报告中的冲突与重复发现同步到冲突账本。 */
-export function syncLintConflicts(root: string, report: KnowledgeLintReport, now = new Date().toISOString()): number {
+/** 将 `kb lint` 报告中的冲突与重复发现同步到冲突账本（支持按 scope 过滤，防止跨层污染）。 */
+export function syncLintConflicts(
+  root: string,
+  report: KnowledgeLintReport,
+  nowOrOptions: string | { now?: string; scopeFilter?: KnowledgeLayerScope } = new Date().toISOString(),
+): number {
+  const now = typeof nowOrOptions === 'string' ? nowOrOptions : (nowOrOptions.now ?? new Date().toISOString());
+  const scopeFilter = typeof nowOrOptions === 'string' ? undefined : nowOrOptions.scopeFilter;
   const conflictFindings = report.findings.filter(item =>
-    item.category === 'potential_conflict' ||
-    item.category === 'exact_duplicate' ||
-    item.category === 'subset_duplicate' ||
-    (item.category === 'needs_review' && item.targets.length >= 2));
+    (!scopeFilter || item.scope === scopeFilter) && (
+      item.category === 'potential_conflict' ||
+      item.category === 'exact_duplicate' ||
+      item.category === 'subset_duplicate' ||
+      (item.category === 'needs_review' && item.targets.length >= 2)
+    ));
   if (!conflictFindings.length) return 0;
   return withTelemetryWriter(root, 0, db => {
     let synced = 0;
@@ -708,6 +716,46 @@ export function syncLintConflicts(root: string, report: KnowledgeLintReport, now
     }
     return synced;
   });
+}
+
+/** 按项目/全局作用域分别同步 Lint 冲突发现，避免 local 模式下将项目冲突写入全局库或反之。 */
+export function syncLintConflictsByScope(
+  root: string,
+  globalRoot: string,
+  scope: KnowledgeScope,
+  report: KnowledgeLintReport,
+  now = new Date().toISOString(),
+): number {
+  let synced = 0;
+  if (scope !== 'global') {
+    synced += syncLintConflicts(root, report, { now, scopeFilter: 'project' });
+  }
+  if (scope !== 'project') {
+    const sameRoot = resolve(root) === resolve(globalRoot);
+    if (!sameRoot || scope === 'global') {
+      synced += syncLintConflicts(globalRoot, report, { now, scopeFilter: 'global' });
+    }
+  }
+  return synced;
+}
+
+/** 跨多遥测根查询冲突并去重，合并后再应用最终 limit 截断。 */
+export function listMergedConflicts(
+  roots: readonly string[],
+  filters: { status?: ConflictStatus | 'unresolved' | 'all'; entryId?: string; limit?: number } = {},
+): ConflictRecord[] {
+  const seen = new Set<string>();
+  const items: ConflictRecord[] = [];
+  for (const tRoot of roots) {
+    for (const item of listConflicts(tRoot, { status: filters.status, entryId: filters.entryId, limit: filters.limit })) {
+      if (!seen.has(item.conflict_id)) {
+        seen.add(item.conflict_id);
+        items.push(item);
+      }
+    }
+  }
+  items.sort((a, b) => b.updated_at.localeCompare(a.updated_at) || a.conflict_id.localeCompare(b.conflict_id));
+  return filters.limit ? items.slice(0, filters.limit) : items;
 }
 
 export function recordLineageEdge(root: string, input: LineageInput): string | undefined {
@@ -797,6 +845,60 @@ export function getKnowledgeLineage(root: string, entryId: string): {
     tier_promotions: edges.filter(edge => edge.relation === 'promotes_tier' && (edge.from_id === entryId || edge.to_id === entryId)),
     conflicts: listConflicts(root, { status: 'all', entryId }),
   };
+}
+
+export type KnowledgeLineageGraph = ReturnType<typeof getKnowledgeLineage>;
+
+const LINEAGE_EDGE_KEYS = [
+  'supersedes',
+  'superseded_by',
+  'merges',
+  'merged_into',
+  'promotes_to',
+  'promoted_from',
+  'consolidates',
+  'consolidated_into',
+  'tier_promotions',
+] as const;
+
+/** 跨多遥测根动态合并单条知识的完整血缘边与冲突记录。 */
+export function getMergedKnowledgeLineage(roots: readonly string[], entryId: string): KnowledgeLineageGraph {
+  const uniqueRoots = [...new Set(roots.map(item => resolve(item)))];
+  if (uniqueRoots.length === 1) return getKnowledgeLineage(uniqueRoots[0], entryId);
+  const merged: KnowledgeLineageGraph = {
+    id: entryId,
+    supersedes: [],
+    superseded_by: [],
+    merges: [],
+    merged_into: [],
+    promotes_to: [],
+    promoted_from: [],
+    consolidates: [],
+    consolidated_into: [],
+    tier_promotions: [],
+    conflicts: [],
+  };
+  const seenEdge = new Set<string>();
+  const seenConf = new Set<string>();
+  for (const tRoot of uniqueRoots) {
+    const part = getKnowledgeLineage(tRoot, entryId);
+    for (const key of LINEAGE_EDGE_KEYS) {
+      for (const edge of part[key]) {
+        const composite = `${key}:${edge.id}`;
+        if (!seenEdge.has(composite)) {
+          seenEdge.add(composite);
+          merged[key].push(edge);
+        }
+      }
+    }
+    for (const conflict of part.conflicts) {
+      if (!seenConf.has(conflict.conflict_id)) {
+        seenConf.add(conflict.conflict_id);
+        merged.conflicts.push(conflict);
+      }
+    }
+  }
+  return merged;
 }
 
 export function readSyncStateMap(root: string, targetProfile: string): Map<string, ExportSyncStateRecord> {

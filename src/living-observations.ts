@@ -1,17 +1,30 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { buildLivingObservationPrompt } from './agent-memory-prompts.js';
 import type { KnowledgeLayerScope } from './kb.js';
 import { findCorpusConflicts } from './knowledge-conflict.js';
 import { computeKnowledgeAnalytics } from './knowledge-telemetry.js';
-import { classifyMemoryDynamic } from './memory-consolidate.js';
+import { classifyMemoryDynamic, loadKnownTaxonomy } from './memory-consolidate.js';
 import { extractMemoryEntities } from './memory-graph.js';
 import type { MemoryRecord, MemoryStore, MemorySynthesisMode } from './memory.js';
 import { chatWithFormatRetry, extractJsonObjectDetailed, type LlmClient } from './upstream/llm.js';
 import { slugify } from './upstream/slug.js';
 import { tokenizeForFts } from './upstream/tokenize.js';
-import { proposeWikiChange } from './wiki-change.js';
+import { detectAndRecordWikiProposalConflicts, proposeWikiChange } from './wiki-change.js';
 import type { Wiki } from './wiki.js';
 import { STOP_WORDS, tokenizeWiki } from './wiki-tokens.js';
+
+/** 为主题生成稳定的 ASCII 标识符（保留既有英文 slugify 结果，纯中文/非 ASCII 使用确定性短哈希防止 obs:- 碰撞）。 */
+export function stableObservationTopicSlug(topic: string): string {
+  const ascii = slugify(topic).replace(/^-+|-+$/g, '');
+  if (ascii && /[a-z0-9]/i.test(ascii)) return ascii;
+  const digest = createHash('sha256').update(topic.trim().toLowerCase()).digest('hex').slice(0, 10);
+  return `cjk-${digest}`;
+}
+
+export function observationIdForTopic(topic: string): string {
+  return `obs:${stableObservationTopicSlug(topic)}`;
+}
 
 export type ObservationConfidence = 'high' | 'medium' | 'low' | 'contested';
 
@@ -212,7 +225,7 @@ export function getObservationInDb(db: DatabaseSync, namespace: string, idOrTopi
     FROM memory_observations
     WHERE namespace = ? AND (lower(id) = lower(?) OR lower(topic) = lower(?) OR lower(id) = lower(?))
     LIMIT 1
-  `).get(namespace, key, key, `obs:${slugify(key)}`) as Parameters<typeof rowToObservation>[0] | undefined;
+  `).get(namespace, key, key, observationIdForTopic(key)) as Parameters<typeof rowToObservation>[0] | undefined;
   return row ? rowToObservation(row) : undefined;
 }
 
@@ -359,7 +372,7 @@ export async function refreshLivingObservations(
   }
 
   const hotQueryWeights = loadHotQueryTokens(options.telemetryRoot, options.globalRoot, options.scope ?? 'project');
-  const existingTopics = memory.listTopics().map(t => ({ name: t.topic, keywords: t.keywords }));
+  const existingTopics = loadKnownTaxonomy(memory);
 
   // 按动态 topic 分组
   const groups = new Map<string, MemoryRecord[]>();
@@ -387,7 +400,10 @@ export async function refreshLivingObservations(
   for (const [topic, members] of groups) {
     if (members.length < minProofCount) continue;
     const entityCounts = new Map<string, { display: string; count: number }>();
-    const topicTokens = new Set<string>(topic.split(/[-_\s/]+/).filter(t => t.length >= 2));
+    const topicTokens = new Set<string>([
+      ...topic.split(/[-_\s/]+/).filter(t => t.length >= 2),
+      ...tokenizeWiki(topic).map(t => t.trim().toLowerCase()).filter(t => t.length >= 2 && !STOP_WORDS.has(t)),
+    ]);
     for (const mem of members) {
       for (const tag of mem.tags ?? []) topicTokens.add(tag.toLowerCase());
       for (const ent of extractMemoryEntities({ content: mem.content, topic: mem.topic, tags: mem.tags, exactValues: mem.exactValues })) {
@@ -469,7 +485,7 @@ export async function refreshLivingObservations(
       }
     }
 
-    const obsId = `obs:${slugify(cand.topic) || cand.topic.replace(/[^a-z0-9_-]+/gi, '-')}`;
+    const obsId = observationIdForTopic(cand.topic);
     const record: LivingObservationRecord = {
       id: obsId,
       topic: cand.topic,
@@ -516,7 +532,7 @@ export function proposeObservationToWiki(
   observation: LivingObservationRecord,
   options: { scope?: string[]; categories?: string[] } = {},
 ) {
-  const slug = slugify(observation.topic) || 'observation';
+  const slug = stableObservationTopicSlug(observation.topic);
   const entry = `entries/obs-${slug}`;
   const promotedFrom = observation.sourceMemoryIds.map(id => `memory:${id}`);
   const evidence = [...promotedFrom];
@@ -526,7 +542,7 @@ export function proposeObservationToWiki(
     `> Observation ID: \`${observation.id}\` | Proof count: ${observation.proofCount} | Confidence: ${observation.confidence}`,
     ...(observation.entities.length ? [`> Anchors: ${observation.entities.map(e => `\`${e}\``).join(', ')}`] : []),
   ];
-  return proposeWikiChange(wiki, {
+  const proposed = proposeWikiChange(wiki, {
     operation: 'create',
     entry,
     title: observation.title,
@@ -537,6 +553,8 @@ export function proposeObservationToWiki(
     promoted_from: promotedFrom,
     body: bodyLines.join('\n'),
   }, evidence);
+  const conflicts = detectAndRecordWikiProposalConflicts(wiki, proposed, { detectedBy: 'wiki_change' });
+  return conflicts.length ? { ...proposed, conflicts } : proposed;
 }
 
 export function renderObservationsCompact(observations: readonly LivingObservationRecord[]): string {

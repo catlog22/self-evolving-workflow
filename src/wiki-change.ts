@@ -8,10 +8,11 @@ import {
   renameWithRetry, requireText, resolveEvolveStorage, stripBom, transaction,
 } from './common.js';
 import { normalizeLineageRef, recordLineageEdge, resolveConflictsForTargets, upsertConflict } from './knowledge-telemetry.js';
+import { findHeuristicConflicts, type ConflictMatch } from './knowledge-conflict.js';
 import { parseFrontmatter } from './upstream/frontmatter.js';
 import { unionSources } from './upstream/merge.js';
 import { readWikiEntryMetadata } from './wiki-entry.js';
-import type { WikiIndexTarget } from './wiki-pages.js';
+import { readWikiPages, type WikiIndexTarget } from './wiki-pages.js';
 
 type Operation = 'create' | 'update' | 'promote' | 'retire';
 type State = 'pending' | 'applying' | 'applied';
@@ -210,9 +211,89 @@ function parseDraft(value: unknown): ChangeDraft {
   };
 }
 
-export function proposeWikiChange(wiki: WikiIndexTarget, value: unknown, evidence: readonly string[], candidate?: {
-  closeout: string; id: string; sources: readonly string[]; related: string[];
-}) {
+export interface WikiChangeCandidate {
+  closeout: string;
+  id: string;
+  sources: readonly string[];
+  related: string[];
+}
+
+/**
+ * 统一对受治理 Wiki 提案（create / update / promote）执行启发式冲突检测并记录到 wiki.root 对应的遥测账本。
+ * 自动排除自身、supersedes 与 merged_from 目标，并跳过已 applied 幂等重放与 retire 提案。
+ */
+export function detectAndRecordWikiProposalConflicts(
+  wiki: WikiIndexTarget,
+  proposed: {
+    operation: Operation;
+    entry: string;
+    state: State;
+    sources: readonly string[];
+    after: string;
+  },
+  options: {
+    detectedBy: 'kb_add' | 'wiki_change';
+    scope?: 'project' | 'global';
+    maxResults?: number;
+  },
+): ConflictMatch[] {
+  if (proposed.state !== 'pending' || proposed.operation === 'retire') return [];
+  const wikiDir = join(wiki.root, 'wiki');
+  if (!existsSync(wikiDir)) return [];
+  const parsed = parseFrontmatter(proposed.after);
+  const rel = `wiki/${proposed.entry}.md`;
+  let meta: ReturnType<typeof readWikiEntryMetadata>;
+  try {
+    meta = readWikiEntryMetadata(rel, { ...parsed.frontmatter, type: parsed.frontmatter.type ?? 'other' }, parsed.body);
+  } catch {
+    return [];
+  }
+  if (!meta) return [];
+  const excludedIds = new Set<string>([proposed.entry]);
+  for (const ref of [...(meta.supersedes ?? []), ...(meta.mergedFrom ?? [])]) {
+    const normalized = normalizeLineageRef(ref);
+    if (normalized.kind === 'wiki') excludedIds.add(normalized.id);
+  }
+  const activeWiki = readWikiPages(wiki.root).filter(
+    page => page.entry?.status === 'active' && !excludedIds.has(page.id),
+  );
+  if (!activeWiki.length) return [];
+  const conflicts = findHeuristicConflicts(
+    {
+      id: proposed.entry,
+      title: typeof parsed.frontmatter.title === 'string' ? parsed.frontmatter.title : undefined,
+      content: parsed.body,
+      scope: meta.scope,
+    },
+    activeWiki.map(page => ({
+      id: page.id,
+      title: page.title,
+      content: page.body,
+      scope: page.entry?.scope,
+      sources: page.sources,
+    })),
+    { maxResults: options.maxResults ?? 5 },
+  ).filter(item => item.relation === 'conflict');
+  if (!conflicts.length) return [];
+  const layerScope = options.scope ?? (resolve(wiki.root) === resolve(evolveDir(homedir())) ? 'global' : 'project');
+  for (const conflict of conflicts) {
+    upsertConflict(wiki.root, {
+      leftId: proposed.entry,
+      rightId: conflict.id,
+      leftKind: 'wiki',
+      rightKind: 'wiki',
+      scope: layerScope,
+      relation: conflict.relation,
+      reason: conflict.reason,
+      score: conflict.score,
+      detectedBy: options.detectedBy,
+      evidence: [...proposed.sources, ...(conflict.sources ?? [])],
+    });
+  }
+  return conflicts;
+}
+
+export function proposeWikiChange(wiki: WikiIndexTarget, value: unknown, evidence: readonly string[], candidate?: WikiChangeCandidate) {
   const draft = parseDraft(value);
   const related = candidate?.related ?? [];
   const request = object(value, 'Wiki change request');

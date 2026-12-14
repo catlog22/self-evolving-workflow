@@ -266,7 +266,7 @@ export interface UnifiedCodeHit {
 export type UnifiedSearchHit = (KnowledgeRecord & { score: number }) | UnifiedCodeHit;
 
 export interface UnifiedSearchSources {
-  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties' | 'getUsageSignals' | 'getTelemetryRoot' | 'searchMemoriesByEntities' | 'searchObservations'>>;
+  kb?: Pick<KnowledgeStore, 'search' | 'constraints'> & Partial<Pick<KnowledgeStore, 'recordHits' | 'getSearchHitCounts' | 'getFeedbackPenalties' | 'getUsageSignals' | 'getTelemetryRoot' | 'searchMemoriesByEntities' | 'searchObservations' | 'getFuzzyMemberIds'>>;
   code?: Pick<CodeGraph, 'search'>;
 }
 
@@ -339,7 +339,7 @@ const EXPLORE_MIN_RELEVANCE_RATIO = 0.65;
 export const DEFAULT_MAX_CONTEXT_CONSTRAINTS = 20;
 export const DEFAULT_MAX_CONTEXT_CONSTRAINT_CHARS = 4000;
 
-function extractQueryConcepts(query: string): string[] {
+export function extractQueryConcepts(query: string): string[] {
   const rawSegments = query
     .toLowerCase()
     .split(WIKI_TOKEN_SPLIT_REGEX)
@@ -355,7 +355,10 @@ function extractQueryConcepts(query: string): string[] {
   return segments;
 }
 
-function computeQueryCoverageFactor(hit: UnifiedSearchHit, concepts: readonly string[]): number {
+export function computeQueryCoverageFactor(
+  hit: Pick<UnifiedSearchHit, 'source' | 'title' | 'content' | 'snippet' | 'path'> & { hop?: number },
+  concepts: readonly string[],
+): number {
   if (concepts.length <= 1) return 1;
   if (hit.source === 'kb' && (hit.hop ?? 0) > 0) return 1;
   const haystack = [hit.title, hit.content, hit.snippet, hit.path]
@@ -457,11 +460,6 @@ function applyUnifiedContextBudget(params: {
   let used = 0;
 
   type BucketName = 'references' | 'episodic' | 'code';
-  const kept = {
-    references: [] as Array<KnowledgeRecord & { score: number }>,
-    episodic: [] as Array<KnowledgeRecord & { score: number }>,
-    code: [] as UnifiedCodeHit[],
-  };
   const keptIndices = {
     references: new Set<number>(),
     episodic: new Set<number>(),
@@ -476,14 +474,13 @@ function applyUnifiedContextBudget(params: {
     const cost = estimateContextItemChars(item);
     if (!forceFirst && used + cost > remaining) return false;
     keptIndices[bucket].add(index);
-    (kept[bucket] as unknown[]).push(item);
     used += cost;
     return true;
   };
 
   for (const bucket of ['references', 'episodic', 'code'] as const) {
     if (params[bucket].length > 0 && remaining > 0) {
-      const anyKept = kept.references.length + kept.episodic.length + kept.code.length > 0;
+      const anyKept = keptIndices.references.size + keptIndices.episodic.size + keptIndices.code.size > 0;
       tryTake(bucket, 0, !anyKept && constraintsUsedChars === 0);
     }
   }
@@ -606,11 +603,17 @@ export async function unifiedSearch(
     throw new InputError('budgetChars/budgetTokens must be a positive integer');
   }
   const candidateCount = Math.max(100, offset + limit + 1);
+  // 预先只拉取一次 usageSignals 并透传到内层 kb.search，消除单次查询 3x-4x 全量重读 wiki.db / memory.db。
+  const needSignals = from.includes('kb') && (applyDecay !== false || explore !== false);
+  const usageSignals = needSignals && sources.kb?.getUsageSignals
+    ? sources.kb.getUsageSignals(scope)
+    : undefined;
   const readKnowledge = async (kind: KnowledgeKind): Promise<UnifiedSearchHit[]> => {
     if (!from.includes('kb') || !sources.kb) return [];
     const filters: KnowledgeFilters = {
       ...knowledgeOptions, scope, kind, limit: 100, page: 1,
       nowMs, applyDecay, trackUsage: false, explore: false,
+      ...(usageSignals ? { usageSignals } : {}),
     };
     if (mode === 'context' && kind !== 'episodic') {
       filters.resolved = true;
@@ -637,7 +640,7 @@ export async function unifiedSearch(
     const ranked = kind === 'episodic' && preferredMemoryTypes?.length
       ? prioritizeMemoryHits(results.map(hit => ({ ...hit, type: hit.type ?? '' })), preferredMemoryTypes)
       : results;
-    return uniqueProjectFirst(ranked).map(hit => ({ ...hit, score: hit.score ?? 0 }));
+    return ranked.map(hit => ({ ...hit, score: hit.score ?? 0 }));
   };
   const readCode = async (): Promise<UnifiedCodeHit[]> => {
     if (!useCode || !sources.code) return [];
@@ -699,10 +702,6 @@ export async function unifiedSearch(
       codeBridgedMemories.push(...bridged);
     }
   }
-  const needSignals = from.includes('kb') && (applyDecay !== false || explore !== false);
-  const usageSignals = needSignals && sources.kb?.getUsageSignals
-    ? sources.kb.getUsageSignals(scope)
-    : undefined;
   const feedbackPenalties = applyDecay !== false && from.includes('kb')
     ? usageSignals?.penalties ?? sources.kb?.getFeedbackPenalties?.(scope) ?? new Map<string, number>()
     : new Map<string, number>();
@@ -818,9 +817,36 @@ export async function unifiedSearch(
   const references = budgeted ? budgeted.references : rankedReferences;
   const episodic = budgeted ? budgeted.episodic : rankedEpisodic;
   const codeHits = budgeted ? budgeted.code : rankedCodeHits;
-  const observations = from.includes('kb') && sources.kb?.searchObservations && (!options.kind || options.kind === 'episodic')
-    ? sources.kb.searchObservations(text, { scope, limit: Math.min(limit, 3) })
+  // 避免 observations 与已返回的 fuzzy 模糊记忆重复注入（按 scope:topic 与 >=50% 折叠成员重叠去重，且先超额拉取再裁剪防止名额饿死）。
+  const returnedFuzzies = episodic.filter(item => item.recordKind === 'fuzzy');
+  const coveredFuzzyTopics = new Set(
+    returnedFuzzies
+      .filter(item => item.topic)
+      .map(item => `${item.scope}:${item.topic!.trim().toLowerCase()}`),
+  );
+  const coveredFuzzyMembers = returnedFuzzies.length > 0 && sources.kb?.getFuzzyMemberIds
+    ? sources.kb.getFuzzyMemberIds(returnedFuzzies.map(item => ({ scope: item.scope, id: item.rawId })))
+    : new Set<string>();
+  const obsLimit = Math.min(limit, 3);
+  const rawObservations = (
+    from.includes('kb') &&
+    sources.kb?.searchObservations &&
+    (!options.kind || options.kind === 'episodic') &&
+    options.withinFuzzyId === undefined
+  )
+    ? sources.kb.searchObservations(text, { scope, limit: obsLimit + coveredFuzzyTopics.size + 4 })
     : [];
+  const observations = rawObservations.filter(obs => {
+    if (coveredFuzzyTopics.has(`${obs.scope}:${obs.topic.trim().toLowerCase()}`)) return false;
+    if (coveredFuzzyMembers.size > 0 && obs.source_memory_ids.length > 0) {
+      let overlap = 0;
+      for (const memId of obs.source_memory_ids) {
+        if (coveredFuzzyMembers.has(`${obs.scope}:${memId}`)) overlap++;
+      }
+      if (overlap / obs.source_memory_ids.length >= 0.5) return false;
+    }
+    return true;
+  }).slice(0, obsLimit);
   recordKbHits([
     ...constraints.map(hit => ({ ...hit, score: 1 })),
     ...references,

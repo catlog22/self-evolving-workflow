@@ -1,5 +1,4 @@
 import { readFileSync } from 'node:fs';
-import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export function readCliPackageVersion(): string {
@@ -43,7 +42,6 @@ export function knowledgeHelp(invocation: 'evolve' = 'evolve') {
   kb extract <messages.json>               Extract episodic records (--session, --mode chat|code)
   kb reminders [ack [id]]                   List or acknowledge knowledge/evolution reminders
   kb hook-jobs [retry|dismiss|restore [id]] Inspect, retry, dismiss or restore background extraction jobs
-  kb hook-worker                          Drain queued hook events without host stdin
   kb closeouts                            Inspect durable Session closeout jobs (--state open|pending|running|failed|done|all)
   kb doctor                               Inspect hooks, model configuration and knowledge backlog (--llm probes the model)
   kb storage                              Preview legacy database migration (--apply to migrate)
@@ -105,7 +103,14 @@ Options:
   --content <text>      Record content (or supply positional text)
   --entry-scope <scope> Formal applicability: project, task:<kind> or path:<glob> (repeatable)
   --evidence <ref>      Evidence for formal knowledge writes (repeatable)
+  --closeout <id>       Bind a closeout receipt ID when staging formal Wiki changes
+  --candidate <id>      Bind a closeout candidate ID (--relationship overlap|conflict|independent --reason <text>)
   --apply               Apply a formal change; otherwise writes return a proposal
+  --resolved            Resolve formal applicability when reading via kb get
+  --history             Include archived episodic versions in kb get (or acknowledged reminders)
+  --sources             Include source messages or evidence refs in kb get
+  --lineage             Include supersession/merge/promotion lineage in kb get
+  --sync-conflicts      Persist detected kb lint conflicts into telemetry.db
   --db <path>           Override the project episodic database
   --namespace <name>    Episodic namespace (default default)
   --reads <path>        Persist a knowledge_reads receipt across calls
@@ -138,6 +143,103 @@ AGENT_MEMORY_LLM_MODEL, AGENT_MEMORY_LLM_API_KEY, AGENT_MEMORY_LLM_REASONING_EFF
 AGENT_MEMORY_LLM_TEMPERATURE, AGENT_MEMORY_LLM_MAX_TOKENS, AGENT_MEMORY_LLM_TOP_P and
 AGENT_MEMORY_LLM_TIMEOUT_MS (Evolve does not bundle a local model).
 Message files contain an array of {id, role, timestamp, content}. Commands return compact JSON by default (pass --verbose for full fields or --format compact for plain text).
+`;
+}
+
+export function searchHelp(invocation: 'evolve' = 'evolve') {
+  return `Usage: ${invocation} search <query> [options]
+
+Aggregate formal Wiki constraints/references, episodic memories, and CodeGraph symbols.
+
+Modes & Sources:
+  --mode context|merged   context: Knowledge Gate envelope (constraints + references + episodic + code)
+                          merged (default): RRF-ranked cross-source results
+  --from kb,code|all      Select sources (default all; --from kb excludes code)
+  --scope local|project|global  Search project + global (default local)
+
+Filtering & Budgets:
+  --kind episodic|reference|constraint   Narrow knowledge kind
+  --task <kind>           Applicable task kind (maps to episodic scene)
+  --path <glob>           Applicable file/dir paths (repeatable)
+  --category <cat>        Formal Wiki categories (repeatable)
+  --session <id>          Bind current Run context (--memory-session <id> filters episodic)
+  --tier top|hot|warm|fuzzy|deep|all     Memory tier filter (default top)
+  --within <fuzzy-id>     Drill down inside a fuzzy memory's folded members
+  --expand-fuzzy          Include top matching folded members for fuzzy hits
+  --budget-chars <n>      Unified character budget across context sections
+  --budget-tokens <n>     Unified token budget (~3.5 chars/token)
+  --limit <n>             Max results per bucket (default 10)
+  --reads <path>          Record knowledge-reads/1.0 receipt (enables q-N:idx in kb get)
+  --format json|compact   Compact JSON (default) or token-lean plain text (--verbose for full fields)
+`;
+}
+
+export function kbHelp(invocation: 'evolve' = 'evolve', showAll = false) {
+  const core = `Usage: ${invocation} kb <action> [options]
+
+Core Mainline (daily read/write/feedback):
+  kb get <id|q-N:idx>...  Read full record(s) (--pick, --resolved, --members, --history, --sources, --lineage)
+  kb add <text>           Write episodic memory, or stage governed Wiki proposal (--kind reference|constraint)
+  kb update <id> [text]   Update episodic memory, or stage Wiki update/promote (--kind constraint, --supersedes)
+  kb delete <id>          Archive episodic memory, or stage Wiki retire (--superseded-by)
+  kb list                 List records with filters & pagination (--kind, --tier, --topic, --status)
+  kb feedback <id>        Record actual use on an existing --reads receipt (--outcome adopted|helpful|ineffective|conflict)
+
+Governance & Closeout:
+  kb changes [change-id]  Inspect staged Wiki proposals in closeout.db
+  kb apply <change-id>    Apply an explicitly approved Wiki change
+  kb closeouts [session]  Inspect durable Session closeout jobs (--state)
+  kb harvest <op> <id>    Extract review candidates (session|conversation|skill|receipt|pending|scan)
+  kb candidates <op>      Manage candidates (show|route|publish|dismiss|restore)
+  kb propose <file.json>  Stage a Wiki change from JSON (prefer kb add/update with --closeout/--candidate)
+
+Curation, Diagnostics & Setup:
+  kb consolidate          Fold non-conflicting cold memories into fuzzy summaries (--mode auto|extractive|llm, --dry-run)
+  kb lint                 Read-only freshness/conflict/anchor audit (--sync-conflicts to persist conflicts)
+  kb analytics            Query hotspots, zero-hit gaps, feedback & promotion candidates
+  kb conflicts [resolve]  List or resolve recorded conflicts
+  kb lineage <id>         Inspect supersedes/merges/promotes_to/consolidates lineage
+  kb doctor               Unified health check (model, hooks, closeouts, reminders, storage)
+  kb export               Incremental export (--target json|markdown|notion|<plugin>, --dry-run)
+  kb config               Configure external LLM API and host hooks (--scope project|global)
+
+Common Options:
+  --root <dir>            Project root (default .)
+  --scope local|project|global  Query scope (default local; writes default to project)
+  --reads <path>          Persist knowledge-reads/1.0 receipt across search/get/feedback
+  --format json|compact   Compact JSON (default) or plain text (--verbose for full fields)
+  --help --all            Show all extended/maintenance subcommands and full option list
+`;
+  if (!showAll) return core;
+  return `${core}
+Extended / Maintenance Commands:
+  kb search <query>       Knowledge-only search (prefer \`${invocation} search <query> --from kb\`)
+  kb topics               List dynamic episodic topics and tier counts
+  kb observations <op>    Telemetry-driven living observations (list|refresh|get|propose)
+  kb sources <id>         Read original messages or evidence refs for an episodic record
+  kb history <id>         Read archived versions of an episodic record (also \`kb get <id> --history\`)
+  kb conversation <id>    Page host conversation for a record/session (also \`${invocation} history show\`)
+  kb init|build|ingest    Initialize Wiki templates, force index rebuild, or LLM-ingest docs
+  kb sync|extract         LLM-extract episodic memories from host transcripts or JSON messages
+  kb import|storage       One-time legacy migration (.workflow/ specs/knowhow & .agent-memory/ DBs)
+  kb reminders|hook-jobs  Inspect/ack reminders or retry/dismiss background hook jobs
+  kb ui|mcp               Launch Evolve Studio web workbench or SEP-1865 MCP App stdio server
+
+Key Options:
+  --kind episodic|reference|constraint   Record kind filter or write target
+  --title <text> / --content <text>      Formal Wiki title & body
+  --entry-scope <scope> / --category <c> Wiki applicability & category (repeatable)
+  --evidence <ref>                       Evidence reference (repeatable)
+  --closeout <id> --candidate <id>       Bind closeout candidate (--relationship overlap|conflict|independent --reason <text>)
+  --apply                                Apply staged formal Wiki change immediately
+  --resolved / --members                 Resolve Wiki applicability / list fuzzy members in kb get
+  --history / --sources / --lineage      Attach archived versions, source refs, or lineage in kb get
+  --supersedes <id> / --superseded-by    Record replacement lineage
+  --promoted-from <id> / --merged-from   Record promotion / merge lineage
+  --tier top|hot|warm|fuzzy|deep|all     Memory tier filter (default top)
+  --topic <t> / --tag <t> / --within     Dynamic topic/tag filter or fuzzy member drilldown
+  --sync-conflicts                       Persist kb lint conflict findings into telemetry.db
+  --target json|markdown|notion|<plugin> Export target (--out, --dry-run, --list-targets)
 `;
 }
 
@@ -181,7 +283,6 @@ export const knowledgeOptions = {
   keyword: { type: 'string' },
   repository: { type: 'string' },
   'include-path-scoped': { type: 'boolean' },
-  'include-memory': { type: 'boolean' },
   trace: { type: 'boolean' },
   'trace-file': { type: 'string' },
   reads: { type: 'string' },
@@ -277,4 +378,8 @@ export const knowledgeOptions = {
   'occurred-before': { type: 'string' },
   'budget-chars': { type: 'string' },
   'budget-tokens': { type: 'string' },
+  'sync-conflicts': { type: 'boolean' },
+  sources: { type: 'boolean' },
+  lineage: { type: 'boolean' },
+  relationship: { type: 'string' },
 } as const;

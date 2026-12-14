@@ -399,6 +399,7 @@ export function renderKbGetCompact(value: unknown): string {
     ? (value as { results: Array<Record<string, unknown>> }).results
     : [value as Record<string, unknown>];
   return items.map(item => {
+    if (item.not_found) return `[${item.id ?? 'unknown'}] (not found)`;
     const header = [
       conflictBadge(item), item.id, item.kind, item.type,
       item.topic ? `topic: ${item.topic}` : undefined,
@@ -413,7 +414,31 @@ export function renderKbGetCompact(value: unknown): string {
           return `  - ${m.memberId} [${m.state}${rec?.tier ? `/${rec.tier}` : ''}]: ${preview}`;
         }).join('\n')
       : '';
-    return `[${header}]${loc}${sources}\n${item.content ?? ''}${members}`;
+    const sourceMessages = Array.isArray(item.source_messages) && item.source_messages.length
+      ? '\nsource_messages:\n' + (item.source_messages as Array<Record<string, unknown>>).map(m => {
+          const preview = typeof m.content === 'string' ? `: ${m.content.replace(/\s+/g, ' ').trim().slice(0, 120)}` : '';
+          return `  - ${m.id}${m.role ? ` (${m.role})` : m.kind ? ` (${m.kind})` : ''}${preview}`;
+        }).join('\n')
+      : '';
+    const history = Array.isArray(item.history) && item.history.length
+      ? '\nhistory:\n' + (item.history as Array<Record<string, unknown>>).map(h => {
+          const preview = String(h.content ?? '').replace(/\s+/g, ' ').trim().slice(0, 120);
+          return `  - v${h.version ?? '?'} (${h.archivedAt ?? h.updatedAt ?? ''}): ${preview}`;
+        }).join('\n')
+      : '';
+    let lineageText = '';
+    if (item.lineage && typeof item.lineage === 'object') {
+      const lin = item.lineage as Record<string, unknown>;
+      const relLines: string[] = [];
+      for (const [k, v] of Object.entries(lin)) {
+        if (k === 'id' || !Array.isArray(v) || v.length === 0) continue;
+        const targets = (v as Array<Record<string, unknown>>).map(e =>
+          String(e.conflict_id ?? (e.from_id === lin.id ? e.to_id : e.from_id) ?? e.id ?? '')).filter(Boolean);
+        if (targets.length) relLines.push(`  - ${k}: ${targets.join(', ')}`);
+      }
+      if (relLines.length) lineageText = '\nlineage:\n' + relLines.join('\n');
+    }
+    return `[${header}]${loc}${sources}\n${item.content ?? ''}${members}${sourceMessages}${history}${lineageText}`;
   }).join('\n---\n') + '\n';
 }
 
