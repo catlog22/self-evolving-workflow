@@ -352,11 +352,12 @@ export function backfillMemoryGraph(db: DatabaseSync, namespace: string): { inde
   const tagsExpr = cols.has('tags_json') ? 'm.tags_json' : "'[]' AS tags_json";
   const occurredExpr = cols.has('occurred_at') ? 'COALESCE(m.occurred_at, m.created_at)' : 'm.created_at';
   const supersededExpr = cols.has('superseded_by') ? 'm.superseded_by' : 'NULL AS superseded_by';
+  const statusFilter = cols.has('status') ? "AND m.status = 'active'" : '';
   const rows = db.prepare(`
     SELECT m.key, m.id, m.type, m.session, m.content, ${topicExpr}, ${tagsExpr},
       ${occurredExpr} AS occurredAt, ${supersededExpr} AS supersededBy, m.updated_at AS updatedAt
     FROM memory_records m
-    WHERE m.namespace = ? AND m.status = 'active'
+    WHERE m.namespace = ? ${statusFilter}
       AND NOT EXISTS (SELECT 1 FROM memory_entities me WHERE me.memory_key = m.key)
     ORDER BY ${occurredExpr} ASC, m.key ASC
   `).all(namespace) as Array<{
@@ -508,6 +509,10 @@ export function traverseMemoryGraph(
       .slice(0, 12)
       .map(([key, score]) => ({ key, score }));
 
+    const recordCols = new Set(
+      (db.prepare('PRAGMA table_info(memory_records)').all() as Array<{ name: string }>).map(col => col.name),
+    );
+    const activeFilter = recordCols.has('status') ? "AND m.status = 'active'" : '';
     const neighborsStmt = db.prepare(`
       SELECT
         CASE WHEN ml.from_key = ? THEN ml.to_key ELSE ml.from_key END AS peerKey,
@@ -516,7 +521,7 @@ export function traverseMemoryGraph(
         ml.via AS via
       FROM memory_links ml
       JOIN memory_records m ON m.key = CASE WHEN ml.from_key = ? THEN ml.to_key ELSE ml.from_key END
-      WHERE (ml.from_key = ? OR ml.to_key = ?) AND m.namespace = ? AND m.status = 'active'
+      WHERE (ml.from_key = ? OR ml.to_key = ?) AND m.namespace = ? ${activeFilter}
     `);
 
     for (let hop = 1; hop <= maxHops && frontier.length > 0 && bestExpanded.size < maxNodes; hop++) {
