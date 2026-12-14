@@ -796,13 +796,20 @@ export async function unifiedSearch(
         isEligible: isExploreEligible,
       })
     : rawReferences).slice(0, limit);
+  // 同一作用域的相同正文只占一个上下文名额，保留排名最高的记录和原始审计数据。
+  const seenEpisodic = new Set<string>();
   const rankedEpisodic = (hitCounts?.size
     ? applyBoundedExploration(rawEpisodic, {
         limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
         minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
         isEligible: isExploreEligible,
       })
-    : rawEpisodic).slice(0, limit);
+    : rawEpisodic).filter(hit => {
+      const key = JSON.stringify([hit.scope, hit.recordKind, hit.content]);
+      if (seenEpisodic.has(key)) return false;
+      seenEpisodic.add(key);
+      return true;
+    }).slice(0, limit);
   const rankedCodeHits = merged.filter((hit): hit is UnifiedCodeHit => hit.source === 'code').slice(0, limit);
   const budgeted = resolvedBudgetChars !== undefined
     ? applyUnifiedContextBudget({

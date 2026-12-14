@@ -31,6 +31,24 @@ function runCli(args, cwd) {
   return JSON.parse(stdout);
 }
 
+test('context collapses identical text within a scope before limiting, retaining audit records and other scopes', async t => {
+  const project = new MemoryStore(':memory:');
+  const global = new MemoryStore(':memory:');
+  t.after(() => { project.close(); global.close(); });
+  const kb = new KnowledgeStore([{ scope: 'project', memory: project }, { scope: 'global', memory: global }]);
+  const content = 'RouteProbe shared note';
+  await project.put({ content, type: 'work_method', priority: 90 });
+  await project.put({ content, type: 'work_fact', priority: 80 });
+  await project.put({ content: 'RouteProbe distinct note', priority: 10 });
+  await global.put({ content, priority: 70 });
+  const result = await unifiedSearch({ kb }, 'RouteProbe', {
+    mode: 'context', from: 'kb', limit: 3, applyDecay: false, explore: false,
+  });
+  assert.equal(result.episodic.length, 3);
+  assert.deepEqual(result.episodic.filter(r => r.content === content).map(r => r.scope).sort(), ['global', 'project']);
+  assert.equal(project.list().results.length, 3);
+});
+
 test('bi-temporal fields: groundMemories derives occurredAt, updates preserve it, supersession sets validUntil, and temporal search filters/boosts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'evolve-bitemporal-'));
   try {
