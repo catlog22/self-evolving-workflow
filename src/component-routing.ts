@@ -29,17 +29,23 @@ export function componentRoutes(root: string) {
         !Array.isArray(route.guards) || !route.guards.length) {
       throw new InputError(`Invalid component route: ${name}; root, context and guards are required`);
     }
+    const resolvedRoot = realpathSync(root);
+    const unresolvedRoot = resolve(root);
     let reason: string | undefined;
     for (const guard of route.guards) {
       if (!guard || typeof guard.path !== 'string' || !guard.path.trim() || typeof guard.sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(guard.sha256)) {
         throw new InputError(`Invalid component guard: ${name}`);
       }
       const path = resolve(root, guard.path);
+      const lexical = relative(unresolvedRoot, path);
+      if (isAbsolute(lexical) || lexical === '..' || lexical.startsWith('..' + sep)) {
+        throw new InputError('Component guards must be regular files inside the host project');
+      }
       if (!existsSync(path)) {
         reason = 'Dependency evidence changed or missing; reverify the route';
         continue;
       }
-      const location = relative(realpathSync(root), realpathSync(path));
+      const location = relative(resolvedRoot, realpathSync(path));
       if (isAbsolute(location) || location === '..' || location.startsWith('..' + sep) || !statSync(path).isFile()) {
         throw new InputError('Component guards must be regular files inside the host project');
       }
@@ -48,8 +54,9 @@ export function componentRoutes(root: string) {
       }
     }
     const target = resolve(root, route.root);
-    if (!existsSync(target) || !statSync(target).isDirectory()) reason = 'Component root is unavailable';
-    return { name, root: target, context: route.context, ready: !reason, ...(reason ? { reason } : {}) };
+    const available = existsSync(target) && statSync(target).isDirectory();
+    if (!available) reason = 'Component root is unavailable';
+    return { name, root: available ? realpathSync(target) : target, context: route.context, ready: !reason, ...(reason ? { reason } : {}) };
   });
 }
 

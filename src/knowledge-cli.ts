@@ -146,6 +146,7 @@ export async function runKnowledgeCli(argv: string[], invocation: 'evolve' = 'ev
     occurredBefore: typeof values['occurred-before'] === 'string' ? values['occurred-before'] : undefined,
     limit, page, hop, knowledgeReads, fromSearchId: values['from-search'],
     telemetrySession: values.session,
+    ...(routedRoot ? { trackUsage: false } : {}),
   };
   const prefix = () => [invocation, 'kb', ...commandFlags({
     root, scope, db: values.db, namespace: values.namespace,

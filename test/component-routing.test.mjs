@@ -1,12 +1,15 @@
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync } from 'node:fs';
-import { join } from 'node:path';
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, rmSync, existsSync, realpathSync, symlinkSync } from 'node:fs';
+import { createRequire } from 'node:module';
+import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { test } from 'node:test';
 import { fileURLToPath } from 'node:url';
+const require = createRequire(import.meta.url);
 const cli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
+const bundledCodegraph = dirname(require.resolve('@colbymchenry/codegraph/package.json'));
 function fixture(t) {
   const base = realpathSync(mkdtempSync(join(tmpdir(), 'evolve-components-')));
   t.after(() => rmSync(base, { recursive: true, force: true }));
@@ -85,9 +88,33 @@ test('component routes reject storage overrides and out-of-project evidence', t 
   }
   const config = join(host, '.evolve/config.json');
   const value = JSON.parse(readFileSync(config, 'utf8'));
-  value.components.widgets.guards[0].path = '../component/entry.ts';
-  writeFileSync(config, JSON.stringify(value));
-  const result = routed('kb', 'list');
-  assert.notEqual(result.status, 0);
-  assert.match(result.stderr, /inside the host project/);
+  for (const badGuard of ['../component/entry.ts', '../component/missing.txt']) {
+    value.components.widgets.guards[0].path = badGuard;
+    writeFileSync(config, JSON.stringify(value));
+    const result = routed('kb', 'list');
+    assert.notEqual(result.status, 0);
+    assert.match(result.stderr, /inside the host project/);
+  }
+});
+
+test('component search does not create component telemetry or collide with host codegraphPath', t => {
+  const { host, component, run, routed } = fixture(t);
+  const hostSdk = join(host, 'host-sdk');
+  symlinkSync(bundledCodegraph, hostSdk, process.platform === 'win32' ? 'junction' : 'dir');
+  const configPath = join(host, '.evolve/config.json');
+  const config = JSON.parse(readFileSync(configPath, 'utf8'));
+  config.codegraphPath = hostSdk;
+  writeFileSync(configPath, JSON.stringify(config));
+  writeFileSync(join(host, 'host.ts'), 'export function hostOnlySymbol() { return 1; }');
+  assert.equal(run('code', 'build').status, 0);
+  assert.equal(routed('code', 'build').status, 0);
+
+  const search = routed('search', 'componentOnlySymbol', '--scope', 'project');
+  assert.equal(search.status, 0, search.stderr);
+  const payload = JSON.parse(search.stdout);
+  assert.equal(payload.component_root, component);
+  assert.ok(payload.results.some(item => item.title === 'componentOnlySymbol'));
+  const kbSearch = routed('kb', 'search', 'componentOnlySymbol', '--scope', 'project');
+  assert.equal(kbSearch.status, 0, kbSearch.stderr);
+  assert.equal(existsSync(join(component, '.evolve')), false);
 });
