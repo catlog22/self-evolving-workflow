@@ -568,3 +568,88 @@ test('hook jobs can be dismissed without re-queuing unchanged transcripts and re
   await assert.rejects(() => dismissMemoryHookJobs(root, 'not-a-sha256'), /exact hook job ID/i);
   await assert.rejects(() => restoreMemoryHookJobs(root, 'not-a-sha256'), /exact hook job ID/i);
 });
+
+test('injected AGENTS.md instructions and echoed reminders are ignored in signals, reminders, and existing polluted stores', async t => {
+  const { root } = await fixture(t);
+  const { detectEntrySignals, stripInjectedHostContext } = await import('../dist/memory-reminders.js');
+
+  assert.equal(
+    stripInjectedHostContext('# AGENTS.md instructions\n\n<INSTRUCTIONS>\n# Codex Code Guidelines\nNever do wrong instead; root cause 规范约束。\n</INSTRUCTIONS>'),
+    '',
+  );
+  assert.equal(
+    stripInjectedHostContext('# AGENTS.md instructions\n\n<INSTRUCTIONS>\nThese AGENTS.md instructions replace all previously provided AGENTS.md instructions.\n</INSTRUCTIONS>\n\nPlease fix this bug.'),
+    'Please fix this bug.',
+  );
+  assert.equal(
+    stripInjectedHostContext('Update AGENTS.md instructions so instead of X we do Y.'),
+    'Update AGENTS.md instructions so instead of X we do Y.',
+  );
+
+  assert.deepEqual(
+    detectEntrySignals('user', '# AGENTS.md instructions <INSTRUCTIONS> Never use wrong approach instead of root cause 规范。'),
+    [],
+  );
+  assert.deepEqual(
+    detectEntrySignals('user', '[Evolve Knowledge & Self-Evolution Reminder]\n- Self-evolution signals (1): wrong approach\n这个提示什么意思？'),
+    [],
+  );
+
+  // Direct recordConversationSignals rejects injected AGENTS.md and echoed Evolve reminder blocks
+  const noneCreated = recordConversationSignals(root, {
+    host: 'codex',
+    session: '01a26f0e-cdd9-7103-a4dd-f75b84862dfb',
+    messages: [
+      {
+        id: 'codex:1',
+        role: 'user',
+        timestamp: time,
+        content: '# AGENTS.md instructions\n\n<INSTRUCTIONS>\n# Codex Code Guidelines\nWrong instead root cause 规范约束。\n</INSTRUCTIONS>',
+      },
+      {
+        id: 'codex:2',
+        role: 'user',
+        timestamp: time,
+        content: '[Evolve Knowledge & Self-Evolution Reminder]\n- Self-evolution signals (2): wrong instead\n这个提示什么意思？',
+      },
+    ],
+  });
+  assert.deepEqual(noneCreated, []);
+
+  // Pre-existing polluted pending-reminders.json entries are filtered from readReminders and buildSessionStartNotice
+  await mkdir(join(root, '.evolve'), { recursive: true });
+  await writeFile(remindersPath(root), JSON.stringify({
+    schema_version: 'evolve-reminders/1.0',
+    items: [
+      {
+        id: 'polluted-1',
+        kind: 'evolve_signal',
+        session_id: '01a26f0e-cdd9-7103-a4dd-f75b84862dfb',
+        host: 'codex',
+        summary: '# AGENTS.md instructions <INSTRUCTIONS> # Codex Code Guidelines ## Code Quality Standards ### Code Quality - Follow p...',
+        signals: ['user_correction'],
+        evidence_ids: ['codex:1'],
+        recommended_command: 'evolve kb harvest conversation 01a26f0e-cdd9-7103-a4dd-f75b84862dfb --host codex --project <project-id>',
+        created_at: time,
+      },
+      {
+        id: 'real-1',
+        kind: 'evolve_signal',
+        session_id: 'real-sess',
+        host: 'codex',
+        summary: '不对，这里漏掉了参数校验。',
+        signals: ['user_correction'],
+        evidence_ids: ['codex:real:1'],
+        recommended_command: 'evolve kb harvest conversation real-sess --host codex --project <project-id>',
+        created_at: time,
+      },
+    ],
+  }));
+
+  const active = readReminders(root);
+  assert.deepEqual(active.map(r => r.id), ['real-1']);
+  const notice = buildSessionStartNotice(root, 'codex');
+  assert.ok(notice);
+  assert.doesNotMatch(notice, /AGENTS\.md instructions/);
+  assert.match(notice, /real-sess/);
+});
