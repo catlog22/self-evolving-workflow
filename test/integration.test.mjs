@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash } from 'node:crypto';
 import { once } from 'node:events';
 import { existsSync } from 'node:fs';
-import { access, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { access, mkdir, mkdtemp, readFile, realpath, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer, request as httpRequest } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -23,7 +23,7 @@ import {
 } from 'self-evolving-workflow';
 
 const execute = promisify(execFile);
-const suiteHome = await mkdtemp(join(tmpdir(), 'evolve-integration-home-'));
+const suiteHome = await realpath(await mkdtemp(join(tmpdir(), 'evolve-integration-home-')));
 const suiteEnv = { ...process.env, HOME: suiteHome, USERPROFILE: suiteHome };
 after(() => rm(suiteHome, { recursive: true, force: true }));
 const run = (file, args, options = {}) => execute(file, args, { ...options,
@@ -32,7 +32,7 @@ const cli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 const workflowCli = fileURLToPath(new URL('../dist/workflow-cli.js', import.meta.url));
 
 async function temp(t, close = async () => {}) {
-  const root = await mkdtemp(join(tmpdir(), 'agent-memory-'));
+  const root = await realpath(await mkdtemp(join(tmpdir(), 'agent-memory-')));
   t.after(async () => {
     await close();
     await rm(root, { recursive: true, force: true });
