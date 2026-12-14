@@ -49,6 +49,26 @@ test('context collapses identical text within a scope before limiting, retaining
   assert.equal(project.list().results.length, 3);
 });
 
+test('context deduplicates episodic content before bounded exploration so duplicates never steal the exploration slot', async t => {
+  const project = new MemoryStore(':memory:');
+  t.after(() => project.close());
+  const kb = new KnowledgeStore([{ scope: 'project', memory: project }]);
+  const shared = 'ExploreDedupProbe alpha';
+  await project.put({ id: 'a1-shared', content: shared, type: 'work_method' });
+  await project.put({ id: 'a2-item', content: 'ExploreDedupProbe bravo' });
+  await project.put({ id: 'a3-item', content: 'ExploreDedupProbe charlie' });
+  await project.put({ id: 'a4-item', content: 'ExploreDedupProbe delta' });
+  await project.put({ id: 'a5-dup', content: shared, type: 'work_fact' });
+  await project.put({ id: 'a6-fresh', content: 'ExploreDedupProbe echo' });
+  for (let i = 0; i < 5; i++) project.recordHits(['a1-shared', 'a2-item', 'a3-item', 'a4-item']);
+  project.recordHits(['a5-dup']);
+  for (let i = 0; i < 2; i++) project.recordHits(['a6-fresh']);
+  const result = await unifiedSearch({ kb }, 'ExploreDedupProbe', {
+    mode: 'context', from: 'kb', limit: 4, applyDecay: false, explore: true, trackUsage: false,
+  });
+  assert.deepEqual(result.episodic.map(r => r.id), ['a1-shared', 'a2-item', 'a3-item', 'a6-fresh']);
+});
+
 test('bi-temporal fields: groundMemories derives occurredAt, updates preserve it, supersession sets validUntil, and temporal search filters/boosts', async () => {
   const dir = mkdtempSync(join(tmpdir(), 'evolve-bitemporal-'));
   try {
