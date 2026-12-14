@@ -304,3 +304,20 @@ test('telemetry-driven living observations aggregate hot topics, detect conflict
     await rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 50 });
   }
 });
+
+test('active search respects expiry before pagination and graph expansion while preserving history', async t => {
+  const memory = new MemoryStore(':memory:');
+  t.after(() => memory.close());
+  const validUntil = '2026-02-01T00:00:00.000Z';
+  const nowMs = Date.parse(validUntil);
+  const expired = await memory.put({ id: 'a-expired', content: 'ExpiryProbe stale', validUntil, priority: 90 });
+  const current = await memory.put({ id: 'b-current', content: 'ExpiryProbe current', priority: 10 });
+  const options = { nowMs, limit: 1, applyDecay: false };
+  const search = async extra => (await memory.search('ExpiryProbe', { ...options, ...extra })).results.map(r => r.id);
+  assert.deepEqual(await search({ nowMs: nowMs - 1 }), [expired.id]);
+  assert.deepEqual(await search({}), [current.id]);
+  assert.deepEqual(await search({ status: 'all', limit: 10 }), [expired.id, current.id]);
+  assert.deepEqual(memory.searchByEntities(['ExpiryProbe'], { nowMs }).map(r => r.id), [current.id]);
+  assert.equal(memory.get(expired.id).validUntil, validUntil);
+  assert.equal(memory.list().results.length, 2);
+});
