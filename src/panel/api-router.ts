@@ -91,6 +91,45 @@ function asString(value: unknown): string | undefined {
   return typeof value === 'string' && value.trim() ? value.trim() : undefined;
 }
 
+function asOptionalHookJobId(body: Record<string, unknown>): string | undefined {
+  if (!Object.hasOwn(body, 'id') || body.id === undefined) {
+    return undefined;
+  }
+  if (typeof body.id !== 'string' || !body.id.trim()) {
+    throw new InputError('Expected an exact hook job ID');
+  }
+  return body.id.trim();
+}
+
+function parseCandidateBatchInput(
+  body: Record<string, unknown>,
+  options: { withReason?: boolean } = {},
+) {
+  if (body.candidateId !== undefined && typeof body.candidateId !== 'string') {
+    throw new InputError('candidateId must be a string');
+  }
+  if (body.candidateIds !== undefined && (!Array.isArray(body.candidateIds) || body.candidateIds.some(item => typeof item !== 'string'))) {
+    throw new InputError('candidateIds must be an array of candidate IDs');
+  }
+  if (body.all !== undefined && typeof body.all !== 'boolean') {
+    throw new InputError('all must be a boolean');
+  }
+  if (options.withReason && body.reason !== undefined && body.reason !== null && typeof body.reason !== 'string') {
+    throw new InputError('reason must be a string');
+  }
+  if (body.scope !== undefined && body.scope !== null && body.scope !== '' && body.scope !== 'project' && body.scope !== 'global') {
+    throw new InputError('scope must be project or global');
+  }
+  return {
+    closeoutId: asString(body.closeoutId) ?? '',
+    ...(body.candidateId !== undefined ? { candidateId: body.candidateId } : {}),
+    ...(body.candidateIds !== undefined ? { candidateIds: body.candidateIds as string[] } : {}),
+    all: body.all === true,
+    ...(options.withReason ? { reason: asString(body.reason) } : {}),
+    scope: (body.scope === 'global' ? 'global' : 'project') as 'project' | 'global',
+  };
+}
+
 function asStringArray(value: unknown): string[] | undefined {
   if (!Array.isArray(value)) return undefined;
   return value.filter((item): item is string => typeof item === 'string');
@@ -289,9 +328,13 @@ export function createPanelApiDispatcher(services: PanelServices): PanelApiDispa
     )],
     ['/api/v1/workspaces/select', body => ({ current: services.manager.selectWorkspace(asString(body.root) ?? '') })],
     ['/api/v1/reminders/ack', (body, _params, ws) => services.triage.ackReminder(asString(body.id), ws)],
-    ['/api/v1/hook-jobs/retry', (body, _params, ws) => services.triage.retryHookJobs(asString(body.id), ws)],
-    ['/api/v1/hook-jobs/dismiss', (body, _params, ws) => services.triage.dismissHookJobs(asString(body.id), ws)],
-    ['/api/v1/hook-jobs/restore', (body, _params, ws) => services.triage.restoreHookJobs(asString(body.id), ws)],
+    ['/api/v1/hook-jobs/retry', (body, _params, ws) => services.triage.retryHookJobs(asOptionalHookJobId(body), ws)],
+    ['/api/v1/hook-jobs/dismiss', (body, _params, ws) => services.triage.dismissHookJobs(asOptionalHookJobId(body), ws)],
+    ['/api/v1/hook-jobs/restore', (body, _params, ws) => services.triage.restoreHookJobs(
+      asOptionalHookJobId(body),
+      ws,
+      { startWorker: body.run !== false },
+    )],
     ['/api/v1/candidates/publish', (body, _params, ws) => services.triage.publishCandidate({
       closeoutId: asString(body.closeoutId) ?? '',
       candidateId: asString(body.candidateId) ?? '',
@@ -299,28 +342,30 @@ export function createPanelApiDispatcher(services: PanelServices): PanelApiDispa
       entry: asString(body.entry),
       scope: body.scope === 'global' ? 'global' : 'project',
     }, ws)],
-    ['/api/v1/candidates/route', (body, _params, ws) => services.triage.routeCandidate({
-      closeoutId: asString(body.closeoutId) ?? '',
-      candidateId: asString(body.candidateId) ?? '',
-      route: (asString(body.route) ?? 'wiki') as CandidateRouteState['route'],
-      status: (asString(body.status) ?? 'routed') as CandidateRouteState['status'],
-      skillId: asString(body.skillId),
-      designTaskId: asString(body.designTaskId),
-      designReceiptId: asString(body.designReceiptId),
-      reason: asString(body.reason),
-      scope: body.scope === 'global' ? 'global' : 'project',
-    }, ws)],
-    ['/api/v1/candidates/dismiss', (body, _params, ws) => services.triage.dismissCandidate({
-      closeoutId: asString(body.closeoutId) ?? '',
-      candidateId: asString(body.candidateId) ?? '',
-      reason: asString(body.reason),
-      scope: body.scope === 'global' ? 'global' : 'project',
-    }, ws)],
-    ['/api/v1/candidates/restore', (body, _params, ws) => services.triage.restoreCandidate({
-      closeoutId: asString(body.closeoutId) ?? '',
-      candidateId: asString(body.candidateId) ?? '',
-      scope: body.scope === 'global' ? 'global' : 'project',
-    }, ws)],
+    ['/api/v1/candidates/route', (body, _params, ws) => {
+      if (body.reason !== undefined && body.reason !== null && typeof body.reason !== 'string') {
+        throw new InputError('reason must be a string');
+      }
+      return services.triage.routeCandidate({
+        closeoutId: asString(body.closeoutId) ?? '',
+        candidateId: asString(body.candidateId) ?? '',
+        route: (asString(body.route) ?? 'wiki') as CandidateRouteState['route'],
+        status: (asString(body.status) ?? 'routed') as CandidateRouteState['status'],
+        skillId: asString(body.skillId),
+        designTaskId: asString(body.designTaskId),
+        designReceiptId: asString(body.designReceiptId),
+        reason: asString(body.reason),
+        scope: body.scope === 'global' ? 'global' : 'project',
+      }, ws);
+    }],
+    ['/api/v1/candidates/dismiss', (body, _params, ws) => services.triage.dismissCandidates(
+      parseCandidateBatchInput(body, { withReason: true }),
+      ws,
+    )],
+    ['/api/v1/candidates/restore', (body, _params, ws) => services.triage.restoreCandidates(
+      parseCandidateBatchInput(body),
+      ws,
+    )],
     ['/api/v1/kb/episodic', (body, _params, ws) => {
       const { scope: rawScope, ...rest } = body;
       return services.kb.addEpisodic({

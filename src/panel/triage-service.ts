@@ -7,11 +7,11 @@ import {
   requireText,
 } from '../common.js';
 import {
-  dismissCloseoutCandidate,
+  dismissCandidates as dismissCloseoutCandidates,
   publishReference,
   readCloseoutCandidate,
   recordCandidateRoute,
-  restoreCloseoutCandidate,
+  restoreCandidates as restoreCloseoutCandidates,
   type CandidateRouteState,
 } from '../closeout.js';
 import { lintKnowledge } from '../knowledge-lint.js';
@@ -251,10 +251,10 @@ export class PanelTriageService {
     return { dismissed };
   }
 
-  async restoreHookJobs(id?: string, workspace?: string) {
+  async restoreHookJobs(id?: string, workspace?: string, options?: { startWorker?: boolean }) {
     const root = this.manager.resolveWorkspace(workspace);
     const restored = await restoreMemoryHookJobs(root, id);
-    if (restored > 0) {
+    if (restored > 0 && options?.startWorker !== false) {
       await startMemoryHookWorker(root);
     }
     return { restored };
@@ -317,39 +317,87 @@ export class PanelTriageService {
     }
   }
 
-  dismissCandidate(
-    input: { closeoutId: string; candidateId: string; reason?: string; scope?: 'project' | 'global' },
+  dismissCandidates(
+    input: {
+      closeoutId: string;
+      candidateId?: string;
+      candidateIds?: string[];
+      all?: boolean;
+      reason?: string;
+      scope?: 'project' | 'global';
+    },
     workspace?: string,
   ) {
     const scope = input.scope ?? 'project';
     const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
     try {
       const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
-      return dismissCloseoutCandidate(wiki, {
+      const singleTarget = input.candidateId !== undefined && !input.candidateIds?.length && !input.all;
+      const ids = [
+        ...(input.candidateId !== undefined ? [input.candidateId] : []),
+        ...(input.candidateIds ?? []),
+      ];
+      const result = dismissCloseoutCandidates(wiki, {
         closeoutId: input.closeoutId,
-        candidateId: input.candidateId,
+        candidateIds: ids,
+        all: input.all,
         reason: input.reason,
+      });
+      if (singleTarget && result.dismissed === 1) {
+        const routeState: CandidateRouteState = {
+          route: result.route,
+          status: result.status,
+          ...(result.reason ? { reason: result.reason } : {}),
+          updated_at: result.updated_at,
+        };
+        return { ...result, route_state: routeState };
+      }
+      return result;
+    } finally {
+      ctx.close();
+    }
+  }
+
+  restoreCandidates(
+    input: {
+      closeoutId: string;
+      candidateId?: string;
+      candidateIds?: string[];
+      all?: boolean;
+      scope?: 'project' | 'global';
+    },
+    workspace?: string,
+  ) {
+    const scope = input.scope ?? 'project';
+    const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
+    try {
+      const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
+      const ids = [
+        ...(input.candidateId !== undefined ? [input.candidateId] : []),
+        ...(input.candidateIds ?? []),
+      ];
+      return restoreCloseoutCandidates(wiki, {
+        closeoutId: input.closeoutId,
+        candidateIds: ids,
+        all: input.all,
       });
     } finally {
       ctx.close();
     }
   }
 
+  dismissCandidate(
+    input: { closeoutId: string; candidateId: string; reason?: string; scope?: 'project' | 'global' },
+    workspace?: string,
+  ) {
+    return this.dismissCandidates(input, workspace);
+  }
+
   restoreCandidate(
     input: { closeoutId: string; candidateId: string; scope?: 'project' | 'global' },
     workspace?: string,
   ) {
-    const scope = input.scope ?? 'project';
-    const ctx = this.manager.openKnowledge({ root: workspace, writable: true, scope });
-    try {
-      const wiki = scope === 'global' && ctx.globalWiki ? ctx.globalWiki : ctx.projectWiki;
-      return restoreCloseoutCandidate(wiki, {
-        closeoutId: input.closeoutId,
-        candidateId: input.candidateId,
-      });
-    } finally {
-      ctx.close();
-    }
+    return this.restoreCandidates(input, workspace);
   }
 
   async doctor(workspace?: string): Promise<PanelDoctorDto> {
@@ -387,6 +435,7 @@ export class PanelTriageService {
         openReminders: reminders.length,
         pendingHookJobs: hookJobs.filter(job => job.state === 'pending' || job.state === 'running').length,
         failedHookJobs: hookJobs.filter(job => job.state === 'failed').length,
+        dismissedHookJobs: hookJobs.filter(job => job.state === 'dismissed').length,
         unharvestedSessions: findUnharvestedSessions(root).length,
         pendingCloseouts: closeouts.filter(job => job.state === 'pending' || job.state === 'failed').length,
       },

@@ -265,6 +265,7 @@ export interface PanelDoctorDto {
     openReminders: number;
     pendingHookJobs: number;
     failedHookJobs: number;
+    dismissedHookJobs: number;
     unharvestedSessions: number;
     pendingCloseouts: number;
   };

@@ -421,8 +421,9 @@ export function createEvolveMcpServer(options: McpAppServerOptions = {}): Evolve
 
   registerAppOnly('evolve_app_hook_restore', 'Restore dismissed hook jobs and re-queue them', {
     id: z.string().optional(),
+    run: z.boolean().optional(),
     workspace: z.string().optional(),
-  }, args => services.triage.restoreHookJobs(args.id, args.workspace));
+  }, args => services.triage.restoreHookJobs(args.id, args.workspace, { startWorker: args.run !== false }));
 
   registerAppOnly('evolve_app_candidate_publish', 'Publish closeout candidate as reference', {
     closeoutId: z.string(),
@@ -436,7 +437,7 @@ export function createEvolveMcpServer(options: McpAppServerOptions = {}): Evolve
   registerAppOnly('evolve_app_candidate_route', 'Record closeout candidate route decision', {
     closeoutId: z.string(),
     candidateId: z.string(),
-    route: z.enum(['wiki', 'skill-addition', 'skill-design', 'deterministic-check']),
+    route: z.enum(['wiki', 'skill-addition', 'skill-design', 'deterministic-check', 'dismissed']),
     status: z.enum(['routed', 'applied', 'rolled_back', 'dismissed']),
     skillId: z.string().optional(),
     designTaskId: z.string().optional(),
@@ -446,20 +447,24 @@ export function createEvolveMcpServer(options: McpAppServerOptions = {}): Evolve
     workspace: z.string().optional(),
   }, args => services.triage.routeCandidate(args, args.workspace));
 
-  registerAppOnly('evolve_app_candidate_dismiss', 'Dismiss a harvest candidate with optional reason', {
+  registerAppOnly('evolve_app_candidate_dismiss', 'Dismiss one or more closeout candidates', {
     closeoutId: z.string(),
-    candidateId: z.string(),
+    candidateId: z.string().optional(),
+    candidateIds: z.array(z.string()).optional(),
+    all: z.boolean().optional(),
     reason: z.string().optional(),
     scope: z.enum(['project', 'global']).optional(),
     workspace: z.string().optional(),
-  }, args => services.triage.dismissCandidate(args, args.workspace));
+  }, args => services.triage.dismissCandidates(args, args.workspace));
 
-  registerAppOnly('evolve_app_candidate_restore', 'Restore a dismissed harvest candidate', {
+  registerAppOnly('evolve_app_candidate_restore', 'Restore dismissed closeout candidates back to pending', {
     closeoutId: z.string(),
-    candidateId: z.string(),
+    candidateId: z.string().optional(),
+    candidateIds: z.array(z.string()).optional(),
+    all: z.boolean().optional(),
     scope: z.enum(['project', 'global']).optional(),
     workspace: z.string().optional(),
-  }, args => services.triage.restoreCandidate(args, args.workspace));
+  }, args => services.triage.restoreCandidates(args, args.workspace));
 
   registerAppOnly('evolve_app_kb_list', 'List knowledge items', {
     scope: z.enum(['project', 'global', 'local']).optional(),
