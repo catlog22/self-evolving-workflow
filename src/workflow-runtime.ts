@@ -13,7 +13,7 @@ import { buildWikiPrior, wikiLookupScope, type WikiLookupScope, type WikiPrior }
 import { workflowName } from './workflow-names.js';
 import {
   bindWorkflowSkill, readWorkflowLink, readWorkflowMarkdown, workflowHash, workflowHeader,
-  workflowRecord,
+  workflowRecord, workflowSkillEntryPath,
 } from './workflow-skills.js';
 import { boundedEvidence, buildAndQueueSessionCloseout } from './runtime/closeout-receipt.js';
 import { applySwarmTeamMutation, materializeSwarmController } from './runtime/swarm-coordinator.js';
@@ -232,7 +232,7 @@ export class WorkflowStore {
       session_id: session.id, run_id: run.id, run_dir: this.runDir(session.id, run.id),
       status: run.status, revision: run.revision, orchestration_revision: session.revision,
       task: { ...run.task, input_refs: run.inputs },
-      skill_ref: run.skill, skill_entry_path: run.skill.package_path + '/' + run.skill.entry,
+      skill_ref: run.skill, skill_entry_path: workflowSkillEntryPath(this.root, run.skill),
       gates: run.skill.gates, upstream_aliases: run.input_aliases,
       knowledge_profile: knowledgeProfile,
       upstream: Object.fromEntries(run.inputs.map(id => [id, session.artifacts[id]])),
