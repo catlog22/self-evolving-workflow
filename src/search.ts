@@ -19,7 +19,7 @@ import { InputError, NotFoundError, pageOffset, pagination, requireText, searchL
 import type { KnowledgeFilters, KnowledgeKind, KnowledgeRecord, KnowledgeStore } from './kb.js';
 import type { MemorySearchOptions, MemoryStore } from './memory.js';
 import type { Wiki, WikiSearchOptions } from './wiki.js';
-import type { WikiContext } from './wiki-entry.js';
+import type { WikiCategory, WikiContext } from './wiki-entry.js';
 import type { KnowledgeReads } from './knowledge-reads.js';
 import { recordQueryAndHits, type QueryReturnedItem } from './knowledge-telemetry.js';
 import { rrfMerge } from './upstream/search-utils.js';
@@ -417,6 +417,17 @@ function fuseSearchLists(
     .sort((left, right) => right.score - left.score || hitKey(left).localeCompare(hitKey(right)));
 }
 
+// 分类提示仅影响展示优先级，不充当 task/path/category 适用范围过滤器。
+const constraintCategoryHints: Record<WikiCategory, RegExp> = {
+  coding: /编码|编程|代码规范|\bcoding\b/i,
+  arch: /架构|\barchitecture\b/i,
+  debug: /调试|排错|\bdebug(?:ging)?\b/i,
+  test: /测试|\btest(?:s|ing)?\b/i,
+  review: /审查|评审|\breview\b/i,
+  learning: /学习|经验|\blearning\b/i,
+  ui: /界面|交互设计|\bui\b/i,
+};
+
 function applyConstraintBudget<T extends { id: string; title: string; content: string }>(
   items: readonly T[],
   maxItems: number,
@@ -778,8 +789,17 @@ export async function unifiedSearch(
   delete constraintOptions.tag;
   delete constraintOptions.withinFuzzyId;
   delete constraintOptions.expandFuzzy;
+  // 先按适用范围和项目优先级排序。仅在同级内比较查询相关性，无需额外检索。
+  const terms = extractQueryConcepts(text);
+  const hints = new Set(Object.entries(constraintCategoryHints)
+    .filter(([, pattern]) => pattern.test(text)).map(([category]) => category));
   const allConstraints = from.includes('kb') && sources.kb && (!options.kind || options.kind === 'constraint')
-    ? uniqueProjectFirst(sources.kb.constraints(constraintOptions))
+    ? uniqueProjectFirst(sources.kb.constraints(constraintOptions, page => {
+        const categoryMatch = page.entry?.categories?.some(category => hints.has(category));
+        const content = (page.title + ' ' + page.body).toLowerCase();
+        const matches = terms.filter(term => content.includes(term)).length;
+        return (categoryMatch ? terms.length + 1 : 0) + matches;
+      }))
     : [];
   const effectiveConstraintBudget = resolvedBudgetChars !== undefined
     ? Math.min(maxConstraintChars, Math.max(400, Math.floor(resolvedBudgetChars * 0.45)))
