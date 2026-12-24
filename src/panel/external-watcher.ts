@@ -1,7 +1,8 @@
 import { closeSync, existsSync, openSync, readSync, statSync, watch, type FSWatcher } from 'node:fs';
 import { readdir, stat } from 'node:fs/promises';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import { evolveDir, LEGACY_AGENT_MEMORY_DIR } from '../common.js';
+import { readEvolveSessions, workflowDbPath } from '../runtime/session-queries.js';
 
 export type ExternalMutationCategory =
   | '/api/v1/sessions/external'
@@ -273,17 +274,23 @@ export function categoriesForPanelMutationPath(
  * Bounded asynchronous incremental DFS scanner for non-recursive `runs/` fallback polling.
  * Each tick performs at most `budget` async `stat` calls via `fs/promises` and resumes on
  * subsequent ticks, guaranteeing complete tree coverage without blocking the event loop.
+ * When `getSkippedTopDirs` is provided, completed historical session directories are skipped
+ * entirely so polling stays focused on active sessions.
  */
 class AsyncIncrementalDirectoryScanner {
   private dirQueue: Array<{ abs: string; rel: string }> = [];
   private entryQueue: Array<{ abs: string; rel: string }> = [];
   private baseline = new Map<string, string>();
   private currentPass = new Map<string, string>();
+  private currentPassSkippedTopDirs = new Set<string>();
   private baselineComplete = false;
   private inFlight = false;
   private disposed = false;
 
-  constructor(private readonly rootDir: string) {}
+  constructor(
+    private readonly rootDir: string,
+    private readonly getSkippedTopDirs?: () => ReadonlySet<string>,
+  ) {}
 
   dispose(): void {
     this.disposed = true;
@@ -291,6 +298,7 @@ class AsyncIncrementalDirectoryScanner {
     this.entryQueue = [];
     this.baseline.clear();
     this.currentPass.clear();
+    this.currentPassSkippedTopDirs.clear();
   }
 
   async poll(budget: number): Promise<'unchanged' | 'changed' | 'missing'> {
@@ -303,6 +311,7 @@ class AsyncIncrementalDirectoryScanner {
         const hadEntries = this.baseline.size > 0;
         this.baseline.clear();
         this.currentPass.clear();
+        this.currentPassSkippedTopDirs.clear();
         this.dirQueue = [];
         this.entryQueue = [];
         this.baselineComplete = true;
@@ -312,6 +321,7 @@ class AsyncIncrementalDirectoryScanner {
       if (this.dirQueue.length === 0 && this.entryQueue.length === 0) {
         this.dirQueue = [{ abs: this.rootDir, rel: '' }];
         this.currentPass = new Map();
+        this.currentPassSkippedTopDirs = new Set(this.getSkippedTopDirs?.() ?? []);
       }
 
       let visited = 0;
@@ -328,6 +338,7 @@ class AsyncIncrementalDirectoryScanner {
             const entry = entries[i]!;
             const rel = node.rel ? `${node.rel}/${entry.name}` : entry.name;
             if (isIgnoredExternalWatchPath(rel)) continue;
+            if (!node.rel && this.currentPassSkippedTopDirs.has(entry.name)) continue;
             this.entryQueue.push({ abs: join(node.abs, entry.name), rel });
           }
           continue;
@@ -361,7 +372,10 @@ class AsyncIncrementalDirectoryScanner {
         if (this.baselineComplete) {
           for (const key of this.baseline.keys()) {
             if (!this.currentPass.has(key)) {
-              changed = true;
+              const topDir = key.split('/')[0]!;
+              if (!this.currentPassSkippedTopDirs.has(topDir)) {
+                changed = true;
+              }
             }
           }
         }
@@ -388,6 +402,7 @@ export class PanelExternalStateWatcher {
   private runsPollTimer: ReturnType<typeof setInterval> | null = null;
   private runsScanner: AsyncIncrementalDirectoryScanner | null = null;
   private runsFallbackIdentity: string | null = null;
+  private completedSessionCache: { workspace: string; dbKey: string; fingerprint: string; ids: Set<string> } | null = null;
 
   private readonly onMutation: (event: ExternalMutationEvent) => void;
   private readonly debounceMs: number;
@@ -562,6 +577,37 @@ export class PanelExternalStateWatcher {
       this.runsScanner = null;
     }
     this.runsFallbackIdentity = null;
+    this.completedSessionCache = null;
+  }
+
+  private getCompletedSessionIds(ws: string): ReadonlySet<string> {
+    const dbPath = workflowDbPath(ws);
+    if (!existsSync(dbPath)) {
+      this.completedSessionCache = null;
+      return new Set();
+    }
+    const fp = computeSqliteDbFingerprint(dirname(dbPath), 'workflow.db');
+    if (
+      this.completedSessionCache
+      && this.completedSessionCache.workspace === ws
+      && this.completedSessionCache.dbKey === dbPath
+      && this.completedSessionCache.fingerprint === fp
+    ) {
+      return this.completedSessionCache.ids;
+    }
+    const ids = new Set<string>();
+    try {
+      for (const session of readEvolveSessions(ws)) {
+        if (session.status === 'completed') {
+          ids.add(session.id);
+        }
+      }
+    } catch {
+      // Fall back to scanning all runs directories if workflow.db is transiently unreadable
+      return new Set();
+    }
+    this.completedSessionCache = { workspace: ws, dbKey: dbPath, fingerprint: fp, ids };
+    return ids;
   }
 
   private detachSlot(slot: WatchSlot): void {
@@ -927,7 +973,7 @@ export class PanelExternalStateWatcher {
 
   private startRunsFallbackPoll(ws: string, runsDir: string): void {
     this.stopRunsFallbackPoll();
-    const scanner = new AsyncIncrementalDirectoryScanner(runsDir);
+    const scanner = new AsyncIncrementalDirectoryScanner(runsDir, () => this.getCompletedSessionIds(ws));
     this.runsScanner = scanner;
     this.runsFallbackIdentity = getDirIdentity(runsDir);
 

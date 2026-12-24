@@ -654,3 +654,70 @@ test('null filename watch callbacks fall back to SQLite fingerprint checks witho
   assert.ok(paths.has('/api/v1/code/external'));
 });
 
+test('fallback runs scanner skips completed historical sessions from workflow.db while watching active ones', async t => {
+  const { DatabaseSync } = await import('node:sqlite');
+  const root = makeTempDir(t, 'evolve-skip-completed-');
+  const store = new WorkflowStore(root);
+  try {
+    store.open('wf-done', 'Completed session', 'Done', [{ id: 's1', command: 'ew-analyze', args: [] }], { actor: 'tester' });
+    store.open('wf-active', 'Active session', 'Open', [{ id: 's1', command: 'ew-analyze', args: [] }], { actor: 'tester' });
+  } finally {
+    store.close();
+  }
+
+  // Mark wf-done as completed in workflow.db
+  const db = new DatabaseSync(join(root, '.evolve', 'workflow.db'));
+  try {
+    const row = db.prepare('SELECT body FROM sessions WHERE id = ?').get('wf-done');
+    const parsed = JSON.parse(String(row.body));
+    parsed.status = 'completed';
+    parsed.completed_at = new Date().toISOString();
+    db.prepare('UPDATE sessions SET body = ? WHERE id = ?').run(JSON.stringify(parsed), 'wf-done');
+  } finally {
+    db.close();
+  }
+
+  const doneOut = join(root, '.evolve', 'runs', 'wf-done', 'run-01', 'outputs');
+  const activeOut = join(root, '.evolve', 'runs', 'wf-active', 'run-01', 'outputs');
+  mkdirSync(doneOut, { recursive: true });
+  mkdirSync(activeOut, { recursive: true });
+  writeFileSync(join(doneOut, 'report.md'), 'old-done', 'utf8');
+  writeFileSync(join(activeOut, 'report.md'), 'old-active', 'utf8');
+
+  const emitted = [];
+  const fakeWatch = (dir, options, listener) => {
+    if (options && typeof options === 'object' && options.recursive) {
+      const err = new Error('recursive watch not supported');
+      err.code = 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM';
+      throw err;
+    }
+    return watch(dir, options, listener);
+  };
+
+  const watcher = new PanelExternalStateWatcher(root, {
+    debounceMs: 40,
+    fallbackPollMs: 40,
+    fallbackScanBudget: 50,
+    watchImpl: fakeWatch,
+    onMutation: event => emitted.push(event),
+  });
+  t.after(() => watcher.close());
+  watcher.start();
+  await sleep(160);
+  assert.equal(emitted.length, 0);
+
+  // Changes inside a completed historical session dir are skipped by the fallback scanner
+  writeFileSync(join(doneOut, 'report.md'), 'touched-done', 'utf8');
+  await sleep(180);
+  assert.equal(emitted.length, 0, 'Completed session directory should be skipped by fallback scanner');
+
+  // Changes inside the active open session dir are still detected promptly
+  writeFileSync(join(activeOut, 'report.md'), 'updated-active', 'utf8');
+  const deadline = Date.now() + 2_500;
+  while (Date.now() < deadline && emitted.length === 0) {
+    await sleep(40);
+  }
+  assert.ok(emitted.some(e => e.path === '/api/v1/sessions/external'), 'Expected active session run file edit to emit');
+});
+
+
