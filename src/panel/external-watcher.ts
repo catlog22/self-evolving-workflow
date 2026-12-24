@@ -1,6 +1,7 @@
-import { closeSync, existsSync, openSync, readdirSync, readSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { closeSync, existsSync, openSync, readSync, statSync, watch, type FSWatcher } from 'node:fs';
+import { readdir, stat } from 'node:fs/promises';
 import { join } from 'node:path';
-import { evolveDir } from '../common.js';
+import { evolveDir, LEGACY_AGENT_MEMORY_DIR } from '../common.js';
 
 export type ExternalMutationCategory =
   | '/api/v1/sessions/external'
@@ -20,15 +21,22 @@ export interface PanelExternalWatcherOptions {
   debounceMs?: number;
   selfWriteCooldownMs?: number;
   fallbackPollMs?: number;
+  fallbackScanBudget?: number;
   watchImpl?: typeof watch;
 }
 
-type WatchSlot = 'root' | 'evolve' | 'runs' | 'hook-jobs' | 'wiki' | 'wiki-entries' | 'codegraph';
+type WatchSlot = 'root' | 'evolve' | 'legacy-evolve' | 'runs' | 'hook-jobs' | 'wiki' | 'wiki-entries' | 'codegraph';
+
+interface ActiveWatchEntry {
+  watcher: FSWatcher;
+  dir: string;
+  identity: string | null;
+}
 
 const DEFAULT_DEBOUNCE_MS = 300;
 const DEFAULT_SELF_WRITE_COOLDOWN_MS = 500;
-const DEFAULT_FALLBACK_POLL_MS = 1500;
-const MAX_FALLBACK_STAT_ENTRIES = 500;
+const DEFAULT_FALLBACK_POLL_MS = 2000;
+const DEFAULT_FALLBACK_SCAN_BUDGET = 200;
 
 const IGNORED_SEGMENTS = new Set(['tmp', '.preview', '.git', 'node_modules']);
 const IGNORED_BASENAMES = new Set(['.ds_store', 'thumbs.db', 'desktop.ini']);
@@ -62,7 +70,17 @@ const EVOLVE_SQLITE_DBS = [
   'closeout.db',
 ] as const;
 
+const LEGACY_SQLITE_DBS = [
+  'workflow.db',
+  'memory.db',
+  'closeout.db',
+] as const;
+
+const LEGACY_SQLITE_DB_SET = new Set<string>(LEGACY_SQLITE_DBS);
+
 const CODEGRAPH_SQLITE_DBS = ['codegraph.db'] as const;
+
+const REMINDERS_FILENAME = 'pending-reminders.json';
 
 function sqliteBaseName(relPath: string): string | null {
   const lower = relPath.toLowerCase();
@@ -137,11 +155,33 @@ function computeSqliteDbFingerprint(dir: string, dbName: string): string {
   return `${dbPart}|${walPart}|${journalPart}`;
 }
 
+function computePlainFileFingerprint(filePath: string): string {
+  try {
+    const st = statSync(filePath);
+    if (st.isFile()) {
+      return `f:${st.size}:${st.mtimeMs}`;
+    }
+  } catch {
+    // missing or inaccessible
+  }
+  return 'f:none';
+}
+
 function isDirectory(dir: string): boolean {
   try {
     return existsSync(dir) && statSync(dir).isDirectory();
   } catch {
     return false;
+  }
+}
+
+function getDirIdentity(dir: string): string | null {
+  try {
+    const st = statSync(dir, { bigint: true });
+    if (!st.isDirectory()) return null;
+    return st.ino !== 0n ? `${st.dev}:${st.ino}` : null;
+  } catch {
+    return null;
   }
 }
 
@@ -229,52 +269,131 @@ export function categoriesForPanelMutationPath(
   return [];
 }
 
-function computeDirectoryFingerprint(dir: string): string {
-  if (!isDirectory(dir)) return '';
-  const items: string[] = [];
-  const stack: Array<{ abs: string; rel: string }> = [{ abs: dir, rel: '' }];
-  while (stack.length > 0 && items.length < MAX_FALLBACK_STAT_ENTRIES) {
-    const current = stack.pop()!;
-    let entries;
+/**
+ * Bounded asynchronous incremental DFS scanner for non-recursive `runs/` fallback polling.
+ * Each tick performs at most `budget` async `stat` calls via `fs/promises` and resumes on
+ * subsequent ticks, guaranteeing complete tree coverage without blocking the event loop.
+ */
+class AsyncIncrementalDirectoryScanner {
+  private dirQueue: Array<{ abs: string; rel: string }> = [];
+  private entryQueue: Array<{ abs: string; rel: string }> = [];
+  private baseline = new Map<string, string>();
+  private currentPass = new Map<string, string>();
+  private baselineComplete = false;
+  private inFlight = false;
+  private disposed = false;
+
+  constructor(private readonly rootDir: string) {}
+
+  dispose(): void {
+    this.disposed = true;
+    this.dirQueue = [];
+    this.entryQueue = [];
+    this.baseline.clear();
+    this.currentPass.clear();
+  }
+
+  async poll(budget: number): Promise<'unchanged' | 'changed' | 'missing'> {
+    if (this.disposed || this.inFlight) return 'unchanged';
+    this.inFlight = true;
     try {
-      entries = readdirSync(current.abs, { withFileTypes: true });
-    } catch {
-      continue;
-    }
-    entries.sort((a, b) => a.name.localeCompare(b.name));
-    for (const entry of entries) {
-      if (items.length >= MAX_FALLBACK_STAT_ENTRIES) break;
-      const rel = current.rel ? `${current.rel}/${entry.name}` : entry.name;
-      if (isIgnoredExternalWatchPath(rel)) continue;
-      const abs = join(current.abs, entry.name);
-      try {
-        const st = statSync(abs);
-        items.push(`${rel}:${st.isDirectory() ? 'd' : 'f'}:${st.size}:${Math.trunc(st.mtimeMs)}`);
-        if (st.isDirectory()) {
-          stack.push({ abs, rel });
-        }
-      } catch {
-        // skip transient entries
+      const rootStat = await stat(this.rootDir).catch(() => null);
+      if (this.disposed) return 'unchanged';
+      if (!rootStat || !rootStat.isDirectory()) {
+        const hadEntries = this.baseline.size > 0;
+        this.baseline.clear();
+        this.currentPass.clear();
+        this.dirQueue = [];
+        this.entryQueue = [];
+        this.baselineComplete = true;
+        return hadEntries ? 'missing' : 'unchanged';
       }
+
+      if (this.dirQueue.length === 0 && this.entryQueue.length === 0) {
+        this.dirQueue = [{ abs: this.rootDir, rel: '' }];
+        this.currentPass = new Map();
+      }
+
+      let visited = 0;
+      let changed = false;
+
+      while (visited < budget && !this.disposed && (this.entryQueue.length > 0 || this.dirQueue.length > 0)) {
+        if (this.entryQueue.length === 0) {
+          const node = this.dirQueue.pop()!;
+          const entries = await readdir(node.abs, { withFileTypes: true }).catch(() => null);
+          if (this.disposed || !entries) continue;
+          entries.sort((a, b) => a.name.localeCompare(b.name));
+          // Push in reverse so pop() visits in deterministic lexicographical order
+          for (let i = entries.length - 1; i >= 0; i -= 1) {
+            const entry = entries[i]!;
+            const rel = node.rel ? `${node.rel}/${entry.name}` : entry.name;
+            if (isIgnoredExternalWatchPath(rel)) continue;
+            this.entryQueue.push({ abs: join(node.abs, entry.name), rel });
+          }
+          continue;
+        }
+
+        const item = this.entryQueue.pop()!;
+        const st = await stat(item.abs).catch(() => null);
+        if (this.disposed) return 'unchanged';
+        visited += 1;
+        if (!st) continue;
+
+        const isDir = st.isDirectory();
+        const sig = `${isDir ? 'd' : 'f'}:${st.size}:${Math.trunc(st.mtimeMs)}`;
+        this.currentPass.set(item.rel, sig);
+        const prev = this.baseline.get(item.rel);
+        if (prev !== undefined) {
+          if (prev !== sig) {
+            changed = true;
+            this.baseline.set(item.rel, sig);
+          }
+        } else {
+          if (this.baselineComplete) changed = true;
+          this.baseline.set(item.rel, sig);
+        }
+        if (isDir) {
+          this.dirQueue.push({ abs: item.abs, rel: item.rel });
+        }
+      }
+
+      if (!this.disposed && this.dirQueue.length === 0 && this.entryQueue.length === 0) {
+        if (this.baselineComplete) {
+          for (const key of this.baseline.keys()) {
+            if (!this.currentPass.has(key)) {
+              changed = true;
+            }
+          }
+        }
+        this.baseline = this.currentPass;
+        this.baselineComplete = true;
+        this.currentPass = new Map();
+      }
+
+      return !this.disposed && changed ? 'changed' : 'unchanged';
+    } finally {
+      this.inFlight = false;
     }
   }
-  return items.join('|');
 }
 
 export class PanelExternalStateWatcher {
   private workspace: string;
   private active = false;
-  private readonly watchers = new Map<WatchSlot, FSWatcher>();
+  private readonly watchers = new Map<WatchSlot, ActiveWatchEntry>();
   private readonly debounceTimers = new Map<string, ReturnType<typeof setTimeout>>();
   private readonly cooldownUntil = new Map<string, number>();
   private readonly sqliteFingerprints = new Map<string, string>();
+  private readonly plainFileFingerprints = new Map<string, string>();
   private runsPollTimer: ReturnType<typeof setInterval> | null = null;
-  private runsFingerprint: string | null = null;
+  private runsScanner: AsyncIncrementalDirectoryScanner | null = null;
+  private runsFallbackIdentity: string | null = null;
 
   private readonly onMutation: (event: ExternalMutationEvent) => void;
   private readonly debounceMs: number;
   private readonly selfWriteCooldownMs: number;
   private readonly fallbackPollMs: number;
+  private readonly fallbackScanBudget: number;
   private readonly watchImpl: typeof watch;
 
   constructor(initialWorkspace: string, options: PanelExternalWatcherOptions) {
@@ -283,6 +402,7 @@ export class PanelExternalStateWatcher {
     this.debounceMs = Math.max(0, options.debounceMs ?? DEFAULT_DEBOUNCE_MS);
     this.selfWriteCooldownMs = Math.max(0, options.selfWriteCooldownMs ?? DEFAULT_SELF_WRITE_COOLDOWN_MS);
     this.fallbackPollMs = Math.max(50, options.fallbackPollMs ?? DEFAULT_FALLBACK_POLL_MS);
+    this.fallbackScanBudget = Math.max(1, options.fallbackScanBudget ?? DEFAULT_FALLBACK_SCAN_BUDGET);
     this.watchImpl = options.watchImpl ?? watch;
   }
 
@@ -330,7 +450,9 @@ export class PanelExternalStateWatcher {
     if (!categories.length) return;
     const until = Date.now() + this.selfWriteCooldownMs;
     const evolveRoot = evolveDir(workspace);
+    const legacyRoot = join(workspace, LEGACY_AGENT_MEMORY_DIR);
     const codegraphRoot = join(workspace, '.codegraph');
+
     for (const category of categories) {
       const key = this.categoryKey(workspace, category);
       this.cooldownUntil.set(key, until);
@@ -342,10 +464,21 @@ export class PanelExternalStateWatcher {
       if (this.active && workspace === this.workspace) {
         if (category === '/api/v1/sessions/external') {
           this.seedSqliteFingerprints(evolveRoot, ['workflow.db', 'history-signals.db']);
+          if (this.watchers.has('legacy-evolve')) {
+            this.seedSqliteFingerprints(legacyRoot, ['workflow.db']);
+          }
         } else if (category === '/api/v1/kb/external') {
           this.seedSqliteFingerprints(evolveRoot, ['memory.db']);
+          if (this.watchers.has('legacy-evolve')) {
+            this.seedSqliteFingerprints(legacyRoot, ['memory.db']);
+          }
         } else if (category === '/api/v1/wiki/external') {
           this.seedSqliteFingerprints(evolveRoot, ['closeout.db']);
+          if (this.watchers.has('legacy-evolve')) {
+            this.seedSqliteFingerprints(legacyRoot, ['closeout.db']);
+          }
+        } else if (category === '/api/v1/hook-jobs/external') {
+          this.seedPlainFileFingerprint(join(evolveRoot, REMINDERS_FILENAME));
         } else if (category === '/api/v1/code/external') {
           this.seedSqliteFingerprints(codegraphRoot, CODEGRAPH_SQLITE_DBS);
         }
@@ -357,18 +490,32 @@ export class PanelExternalStateWatcher {
     return `${workspace}\0${category}`;
   }
 
-  private isSuppressed(key: string): boolean {
+  private getRemainingCooldownMs(key: string): number {
     const until = this.cooldownUntil.get(key);
-    if (until === undefined) return false;
-    if (Date.now() < until) return true;
+    if (until === undefined) return 0;
+    const remaining = until - Date.now();
+    if (remaining > 0) return remaining;
     this.cooldownUntil.delete(key);
-    return false;
+    return 0;
   }
 
-  private schedule(workspace: string, category: ExternalMutationCategory): void {
+  private schedule(
+    workspace: string,
+    category: ExternalMutationCategory,
+    options?: { deferPastCooldown?: boolean },
+  ): void {
     if (!this.active || workspace !== this.workspace) return;
     const key = this.categoryKey(workspace, category);
-    if (this.isSuppressed(key)) return;
+    const remainingCooldown = this.getRemainingCooldownMs(key);
+    const deferPastCooldown = Boolean(options?.deferPastCooldown);
+
+    if (remainingCooldown > 0 && !deferPastCooldown) {
+      return;
+    }
+
+    const delay = deferPastCooldown && remainingCooldown > 0
+      ? Math.max(this.debounceMs, remainingCooldown)
+      : this.debounceMs;
 
     const existing = this.debounceTimers.get(key);
     if (existing) clearTimeout(existing);
@@ -376,21 +523,21 @@ export class PanelExternalStateWatcher {
     const timer = setTimeout(() => {
       this.debounceTimers.delete(key);
       if (!this.active || workspace !== this.workspace) return;
-      if (this.isSuppressed(key)) return;
+      if (!deferPastCooldown && this.getRemainingCooldownMs(key) > 0) return;
       try {
         this.onMutation({ path: category, workspace, source: 'fs-watch' });
       } catch {
         // isolate subscriber errors
       }
-    }, this.debounceMs);
+    }, delay);
     timer.unref?.();
     this.debounceTimers.set(key, timer);
   }
 
   private teardownWatchersAndTimers(): void {
-    for (const watcher of this.watchers.values()) {
+    for (const entry of this.watchers.values()) {
       try {
-        watcher.close();
+        entry.watcher.close();
       } catch {
         // ignore close errors
       }
@@ -401,7 +548,38 @@ export class PanelExternalStateWatcher {
     }
     this.debounceTimers.clear();
     this.sqliteFingerprints.clear();
+    this.plainFileFingerprints.clear();
     this.stopRunsFallbackPoll();
+  }
+
+  private stopRunsFallbackPoll(): void {
+    if (this.runsPollTimer) {
+      clearInterval(this.runsPollTimer);
+      this.runsPollTimer = null;
+    }
+    if (this.runsScanner) {
+      this.runsScanner.dispose();
+      this.runsScanner = null;
+    }
+    this.runsFallbackIdentity = null;
+  }
+
+  private detachSlot(slot: WatchSlot): void {
+    const existing = this.watchers.get(slot);
+    if (existing) {
+      this.watchers.delete(slot);
+      try {
+        existing.watcher.close();
+      } catch {
+        // ignore close errors
+      }
+    }
+    if (slot === 'runs') {
+      this.stopRunsFallbackPoll();
+    }
+    if (slot === 'wiki') {
+      this.detachSlot('wiki-entries');
+    }
   }
 
   private seedSqliteFingerprints(dir: string, dbNames: readonly string[]): void {
@@ -409,6 +587,26 @@ export class PanelExternalStateWatcher {
       const key = join(dir, dbName);
       this.sqliteFingerprints.set(key, computeSqliteDbFingerprint(dir, dbName));
     }
+  }
+
+  private clearSqliteFingerprints(dir: string, dbNames: readonly string[]): void {
+    for (const dbName of dbNames) {
+      this.sqliteFingerprints.delete(join(dir, dbName));
+    }
+  }
+
+  private seedPlainFileFingerprint(filePath: string): void {
+    this.plainFileFingerprints.set(filePath, computePlainFileFingerprint(filePath));
+  }
+
+  private hasPlainFileChanged(filePath: string): boolean {
+    const next = computePlainFileFingerprint(filePath);
+    const prev = this.plainFileFingerprints.get(filePath);
+    this.plainFileFingerprints.set(filePath, next);
+    if (prev === undefined) {
+      return next !== 'f:none';
+    }
+    return next !== prev;
   }
 
   private hasSqliteDbChanged(dir: string, relPath: string): boolean {
@@ -424,44 +622,27 @@ export class PanelExternalStateWatcher {
     return next !== prev;
   }
 
-  private stopRunsFallbackPoll(): void {
-    if (this.runsPollTimer) {
-      clearInterval(this.runsPollTimer);
-      this.runsPollTimer = null;
-    }
-    this.runsFingerprint = null;
-  }
-
-  private detachSlot(slot: WatchSlot): void {
-    const existing = this.watchers.get(slot);
-    if (existing) {
-      this.watchers.delete(slot);
-      try {
-        existing.close();
-      } catch {
-        // ignore close errors
-      }
-    }
-    if (slot === 'runs') {
-      this.stopRunsFallbackPoll();
-    }
-    if (slot === 'wiki') {
-      this.detachSlot('wiki-entries');
-    }
+  private isLegacyDbActive(ws: string, dbName: string): boolean {
+    const evolveRoot = evolveDir(ws);
+    return !existsSync(join(evolveRoot, dbName));
   }
 
   private attachAllForCurrentWorkspace(): void {
     const ws = this.workspace;
     const evolveRoot = evolveDir(ws);
+    const legacyRoot = join(ws, LEGACY_AGENT_MEMORY_DIR);
     const wikiRoot = join(ws, 'wiki');
     const codegraphRoot = join(ws, '.codegraph');
 
-    this.attachRootWatcher(ws, evolveRoot, wikiRoot, codegraphRoot);
-    this.attachEvolveWatcher(ws, evolveRoot);
+    this.attachRootWatcher(ws, evolveRoot, legacyRoot, wikiRoot, codegraphRoot);
+    this.attachEvolveWatcher(ws, evolveRoot, true);
+    if (legacyRoot !== evolveRoot) {
+      this.attachLegacyEvolveWatcher(ws, legacyRoot, true);
+    }
     this.attachRunsWatcher(ws, join(evolveRoot, 'runs'));
     this.attachHookJobsWatcher(ws, join(evolveRoot, 'hook-jobs'));
     this.attachWikiWatcher(ws, wikiRoot);
-    this.attachCodeGraphWatcher(ws, codegraphRoot);
+    this.attachCodeGraphWatcher(ws, codegraphRoot, true);
   }
 
   private createWatcher(
@@ -472,6 +653,7 @@ export class PanelExternalStateWatcher {
   ): boolean {
     if (!this.active || !isDirectory(dir)) return false;
     this.detachSlot(slot);
+    const identity = getDirIdentity(dir);
     try {
       const watcher = this.watchImpl(
         dir,
@@ -484,80 +666,158 @@ export class PanelExternalStateWatcher {
       watcher.on('error', () => {
         this.detachSlot(slot);
       });
-      this.watchers.set(slot, watcher);
+      this.watchers.set(slot, { watcher, dir, identity });
       return true;
     } catch {
       return false;
     }
   }
 
-  private attachRootWatcher(ws: string, evolveRoot: string, wikiRoot: string, codegraphRoot: string): void {
+  private reconcileDirectorySlot(
+    slot: WatchSlot,
+    dir: string,
+    handlers: {
+      attach: () => void;
+      onAppearOrReplace: () => void;
+      onDisappear: () => void;
+    },
+  ): void {
+    const exists = isDirectory(dir);
+    const existing = this.watchers.get(slot);
+    if (!exists) {
+      if (existing) {
+        this.detachSlot(slot);
+        handlers.onDisappear();
+      }
+      return;
+    }
+    const nextIdentity = getDirIdentity(dir);
+    if (!existing) {
+      handlers.attach();
+      handlers.onAppearOrReplace();
+      return;
+    }
+    if (existing.identity !== null && nextIdentity !== null && existing.identity !== nextIdentity) {
+      this.detachSlot(slot);
+      handlers.attach();
+      handlers.onAppearOrReplace();
+    }
+  }
+
+  private attachRootWatcher(
+    ws: string,
+    evolveRoot: string,
+    legacyRoot: string,
+    wikiRoot: string,
+    codegraphRoot: string,
+  ): void {
     this.createWatcher('root', ws, false, filename => {
       if (ws !== this.workspace) return;
       const rel = normalizeWatchPath(filename);
       const top = rel ? rel.split('/')[0]!.toLowerCase() : null;
 
       if (evolveRoot !== ws && (!top || top === '.evolve')) {
-        if (!this.watchers.has('evolve') && isDirectory(evolveRoot)) {
-          this.attachEvolveWatcher(ws, evolveRoot, false);
-          this.scanNewlyCreatedEvolveDir(ws, evolveRoot);
-        } else if (this.watchers.has('evolve') && !isDirectory(evolveRoot)) {
-          this.detachSlot('evolve');
-          this.detachSlot('runs');
-          this.detachSlot('hook-jobs');
-        }
+        this.reconcileDirectorySlot('evolve', evolveRoot, {
+          attach: () => this.attachEvolveWatcher(ws, evolveRoot, false),
+          onAppearOrReplace: () => {
+            this.detachSlot('runs');
+            this.detachSlot('hook-jobs');
+            this.scanNewlyCreatedEvolveDir(ws, evolveRoot);
+          },
+          onDisappear: () => {
+            this.detachSlot('runs');
+            this.detachSlot('hook-jobs');
+            this.clearSqliteFingerprints(evolveRoot, EVOLVE_SQLITE_DBS);
+            this.plainFileFingerprints.delete(join(evolveRoot, REMINDERS_FILENAME));
+            this.schedule(ws, '/api/v1/sessions/external', { deferPastCooldown: true });
+            this.schedule(ws, '/api/v1/kb/external', { deferPastCooldown: true });
+            this.schedule(ws, '/api/v1/wiki/external', { deferPastCooldown: true });
+            this.schedule(ws, '/api/v1/hook-jobs/external', { deferPastCooldown: true });
+          },
+        });
+      }
+
+      if (legacyRoot !== evolveRoot && (!top || top === LEGACY_AGENT_MEMORY_DIR)) {
+        this.reconcileDirectorySlot('legacy-evolve', legacyRoot, {
+          attach: () => this.attachLegacyEvolveWatcher(ws, legacyRoot, false),
+          onAppearOrReplace: () => this.scanNewlyCreatedLegacyDir(ws, legacyRoot),
+          onDisappear: () => {
+            this.clearSqliteFingerprints(legacyRoot, LEGACY_SQLITE_DBS);
+            for (const dbName of LEGACY_SQLITE_DBS) {
+              if (this.isLegacyDbActive(ws, dbName)) {
+                const cat = EVOLVE_FILE_CATEGORY_MAP[dbName];
+                if (cat) this.schedule(ws, cat, { deferPastCooldown: true });
+              }
+            }
+          },
+        });
       }
 
       if (!top || top === 'wiki') {
-        if (!this.watchers.has('wiki') && isDirectory(wikiRoot)) {
-          this.attachWikiWatcher(ws, wikiRoot);
-          this.schedule(ws, '/api/v1/wiki/external');
-        } else if (this.watchers.has('wiki') && !isDirectory(wikiRoot)) {
-          this.detachSlot('wiki');
-        }
+        this.reconcileDirectorySlot('wiki', wikiRoot, {
+          attach: () => this.attachWikiWatcher(ws, wikiRoot),
+          onAppearOrReplace: () => this.schedule(ws, '/api/v1/wiki/external'),
+          onDisappear: () => this.schedule(ws, '/api/v1/wiki/external', { deferPastCooldown: true }),
+        });
       }
 
       if (!top || top === '.codegraph') {
-        if (!this.watchers.has('codegraph') && isDirectory(codegraphRoot)) {
-          this.attachCodeGraphWatcher(ws, codegraphRoot, false);
-          if (this.hasSqliteDbChanged(codegraphRoot, 'codegraph.db')) {
-            this.schedule(ws, '/api/v1/code/external');
-          }
-        } else if (this.watchers.has('codegraph') && !isDirectory(codegraphRoot)) {
-          this.detachSlot('codegraph');
-        }
+        this.reconcileDirectorySlot('codegraph', codegraphRoot, {
+          attach: () => this.attachCodeGraphWatcher(ws, codegraphRoot, false),
+          onAppearOrReplace: () => {
+            if (this.hasSqliteDbChanged(codegraphRoot, 'codegraph.db')) {
+              this.schedule(ws, '/api/v1/code/external', { deferPastCooldown: true });
+            }
+          },
+          onDisappear: () => {
+            this.clearSqliteFingerprints(codegraphRoot, CODEGRAPH_SQLITE_DBS);
+            this.schedule(ws, '/api/v1/code/external', { deferPastCooldown: true });
+          },
+        });
       }
     });
   }
 
   private scanNewlyCreatedEvolveDir(ws: string, evolveRoot: string): void {
     const runsDir = join(evolveRoot, 'runs');
-    if (!this.watchers.has('runs') && isDirectory(runsDir)) {
+    if (isDirectory(runsDir)) {
       this.attachRunsWatcher(ws, runsDir);
       this.schedule(ws, '/api/v1/sessions/external');
     }
     const hookJobsDir = join(evolveRoot, 'hook-jobs');
-    if (!this.watchers.has('hook-jobs') && isDirectory(hookJobsDir)) {
+    if (isDirectory(hookJobsDir)) {
       this.attachHookJobsWatcher(ws, hookJobsDir);
       this.schedule(ws, '/api/v1/hook-jobs/external');
     }
-    try {
-      for (const name of readdirSync(evolveRoot)) {
-        const category = classifyEvolveWatchFile(name);
-        if (category && this.hasSqliteDbChanged(evolveRoot, name)) {
-          this.schedule(ws, category);
-        }
+    for (const dbName of EVOLVE_SQLITE_DBS) {
+      if (this.hasSqliteDbChanged(evolveRoot, dbName)) {
+        const cat = EVOLVE_FILE_CATEGORY_MAP[dbName];
+        if (cat) this.schedule(ws, cat, { deferPastCooldown: true });
       }
-    } catch {
-      // ignore transient directory errors
+    }
+    const remindersFile = join(evolveRoot, REMINDERS_FILENAME);
+    if (this.hasPlainFileChanged(remindersFile)) {
+      this.schedule(ws, '/api/v1/hook-jobs/external', { deferPastCooldown: true });
+    }
+  }
+
+  private scanNewlyCreatedLegacyDir(ws: string, legacyRoot: string): void {
+    for (const dbName of LEGACY_SQLITE_DBS) {
+      if (!this.isLegacyDbActive(ws, dbName)) continue;
+      if (this.hasSqliteDbChanged(legacyRoot, dbName)) {
+        const cat = EVOLVE_FILE_CATEGORY_MAP[dbName];
+        if (cat) this.schedule(ws, cat, { deferPastCooldown: true });
+      }
     }
   }
 
   private attachEvolveWatcher(ws: string, evolveRoot: string, seedBaselines = true): void {
     const runsDir = join(evolveRoot, 'runs');
     const hookJobsDir = join(evolveRoot, 'hook-jobs');
+    const remindersFile = join(evolveRoot, REMINDERS_FILENAME);
     if (seedBaselines && isDirectory(evolveRoot)) {
       this.seedSqliteFingerprints(evolveRoot, EVOLVE_SQLITE_DBS);
+      this.seedPlainFileFingerprint(remindersFile);
     }
     this.createWatcher('evolve', evolveRoot, false, filename => {
       if (ws !== this.workspace) return;
@@ -565,26 +825,81 @@ export class PanelExternalStateWatcher {
       const top = rel ? rel.split('/')[0]!.toLowerCase() : null;
 
       if (!top || top === 'runs') {
-        if (!this.watchers.has('runs') && isDirectory(runsDir)) {
+        const hasActiveRuns = this.watchers.has('runs') || this.runsScanner !== null;
+        const nextIdentity = getDirIdentity(runsDir);
+        const currentIdentity = this.watchers.get('runs')?.identity ?? this.runsFallbackIdentity;
+        if (!isDirectory(runsDir)) {
+          if (hasActiveRuns) {
+            this.detachSlot('runs');
+            this.schedule(ws, '/api/v1/sessions/external', { deferPastCooldown: true });
+          }
+        } else if (!hasActiveRuns || (currentIdentity !== null && nextIdentity !== null && currentIdentity !== nextIdentity)) {
+          this.detachSlot('runs');
           this.attachRunsWatcher(ws, runsDir);
           this.schedule(ws, '/api/v1/sessions/external');
-        } else if (this.watchers.has('runs') && !isDirectory(runsDir)) {
-          this.detachSlot('runs');
         }
       }
 
       if (!top || top === 'hook-jobs') {
-        if (!this.watchers.has('hook-jobs') && isDirectory(hookJobsDir)) {
-          this.attachHookJobsWatcher(ws, hookJobsDir);
-          this.schedule(ws, '/api/v1/hook-jobs/external');
-        } else if (this.watchers.has('hook-jobs') && !isDirectory(hookJobsDir)) {
-          this.detachSlot('hook-jobs');
+        this.reconcileDirectorySlot('hook-jobs', hookJobsDir, {
+          attach: () => this.attachHookJobsWatcher(ws, hookJobsDir),
+          onAppearOrReplace: () => this.schedule(ws, '/api/v1/hook-jobs/external'),
+          onDisappear: () => this.schedule(ws, '/api/v1/hook-jobs/external', { deferPastCooldown: true }),
+        });
+      }
+
+      if (!rel) {
+        for (const dbName of EVOLVE_SQLITE_DBS) {
+          if (this.hasSqliteDbChanged(evolveRoot, dbName)) {
+            const cat = EVOLVE_FILE_CATEGORY_MAP[dbName];
+            if (cat) this.schedule(ws, cat, { deferPastCooldown: true });
+          }
         }
+        if (this.hasPlainFileChanged(remindersFile)) {
+          this.schedule(ws, '/api/v1/hook-jobs/external', { deferPastCooldown: true });
+        }
+        return;
       }
 
       const category = classifyEvolveWatchFile(rel);
-      if (category && rel && this.hasSqliteDbChanged(evolveRoot, rel)) {
-        this.schedule(ws, category);
+      if (!category) return;
+      if (rel.toLowerCase() === REMINDERS_FILENAME) {
+        if (this.hasPlainFileChanged(remindersFile)) {
+          this.schedule(ws, category, { deferPastCooldown: true });
+        }
+        return;
+      }
+      if (this.hasSqliteDbChanged(evolveRoot, rel)) {
+        this.schedule(ws, category, { deferPastCooldown: true });
+      }
+    });
+  }
+
+  private attachLegacyEvolveWatcher(ws: string, legacyRoot: string, seedBaselines = true): void {
+    if (seedBaselines && isDirectory(legacyRoot)) {
+      this.seedSqliteFingerprints(legacyRoot, LEGACY_SQLITE_DBS);
+    }
+    this.createWatcher('legacy-evolve', legacyRoot, false, filename => {
+      if (ws !== this.workspace) return;
+      const rel = normalizeWatchPath(filename);
+      if (!rel) {
+        for (const dbName of LEGACY_SQLITE_DBS) {
+          if (!this.isLegacyDbActive(ws, dbName)) continue;
+          if (this.hasSqliteDbChanged(legacyRoot, dbName)) {
+            const cat = EVOLVE_FILE_CATEGORY_MAP[dbName];
+            if (cat) this.schedule(ws, cat, { deferPastCooldown: true });
+          }
+        }
+        return;
+      }
+
+      const category = classifyEvolveWatchFile(rel);
+      if (!category) return;
+      const dbName = sqliteBaseName(rel);
+      if (!dbName || !LEGACY_SQLITE_DB_SET.has(dbName)) return;
+      if (!this.isLegacyDbActive(ws, dbName)) return;
+      if (this.hasSqliteDbChanged(legacyRoot, rel)) {
+        this.schedule(ws, category, { deferPastCooldown: true });
       }
     });
   }
@@ -604,29 +919,37 @@ export class PanelExternalStateWatcher {
       return;
     }
 
-    // Fallback for platforms where fs.watch({ recursive: true }) is unsupported
-    this.createWatcher('runs', runsDir, false, onRunsEvent);
+    // Fallback for platforms where fs.watch({ recursive: true }) is unsupported.
+    // Avoid attaching a redundant non-recursive watcher on `runsDir` alongside polling,
+    // because reading child directories can update `atime` and self-trigger fs.watch.
     this.startRunsFallbackPoll(ws, runsDir);
   }
 
   private startRunsFallbackPoll(ws: string, runsDir: string): void {
     this.stopRunsFallbackPoll();
-    this.runsFingerprint = computeDirectoryFingerprint(runsDir);
-    this.runsPollTimer = setInterval(() => {
-      if (!this.active || ws !== this.workspace) {
-        this.stopRunsFallbackPoll();
+    const scanner = new AsyncIncrementalDirectoryScanner(runsDir);
+    this.runsScanner = scanner;
+    this.runsFallbackIdentity = getDirIdentity(runsDir);
+
+    const tick = () => {
+      if (!this.active || ws !== this.workspace || this.runsScanner !== scanner) {
         return;
       }
-      if (!isDirectory(runsDir)) {
-        this.detachSlot('runs');
-        return;
-      }
-      const next = computeDirectoryFingerprint(runsDir);
-      if (next !== this.runsFingerprint) {
-        this.runsFingerprint = next;
-        this.schedule(ws, '/api/v1/sessions/external');
-      }
-    }, this.fallbackPollMs);
+      void scanner.poll(this.fallbackScanBudget).then(outcome => {
+        if (!this.active || ws !== this.workspace || this.runsScanner !== scanner) {
+          return;
+        }
+        if (outcome === 'missing') {
+          this.detachSlot('runs');
+          this.schedule(ws, '/api/v1/sessions/external', { deferPastCooldown: true });
+        } else if (outcome === 'changed') {
+          this.schedule(ws, '/api/v1/sessions/external', { deferPastCooldown: true });
+        }
+      });
+    };
+
+    tick();
+    this.runsPollTimer = setInterval(tick, this.fallbackPollMs);
     this.runsPollTimer.unref?.();
   }
 
@@ -657,8 +980,12 @@ export class PanelExternalStateWatcher {
       if (ws !== this.workspace) return;
       const rel = normalizeWatchPath(filename);
       const top = rel ? rel.split('/')[0]!.toLowerCase() : null;
-      if ((!top || top === 'entries') && !this.watchers.has('wiki-entries') && isDirectory(entriesDir)) {
-        this.createWatcher('wiki-entries', entriesDir, false, onWikiEvent);
+      if (!top || top === 'entries') {
+        this.reconcileDirectorySlot('wiki-entries', entriesDir, {
+          attach: () => this.createWatcher('wiki-entries', entriesDir, false, onWikiEvent),
+          onAppearOrReplace: () => this.schedule(ws, '/api/v1/wiki/external'),
+          onDisappear: () => this.schedule(ws, '/api/v1/wiki/external', { deferPastCooldown: true }),
+        });
       }
       onWikiEvent(filename);
     });
@@ -674,9 +1001,17 @@ export class PanelExternalStateWatcher {
     this.createWatcher('codegraph', codegraphRoot, false, filename => {
       if (ws !== this.workspace) return;
       const rel = normalizeWatchPath(filename);
+      if (!rel) {
+        for (const dbName of CODEGRAPH_SQLITE_DBS) {
+          if (this.hasSqliteDbChanged(codegraphRoot, dbName)) {
+            this.schedule(ws, '/api/v1/code/external', { deferPastCooldown: true });
+          }
+        }
+        return;
+      }
       const category = classifyCodeGraphWatchFile(rel);
-      if (category && rel && this.hasSqliteDbChanged(codegraphRoot, rel)) {
-        this.schedule(ws, category);
+      if (category && this.hasSqliteDbChanged(codegraphRoot, rel)) {
+        this.schedule(ws, category, { deferPastCooldown: true });
       }
     });
   }

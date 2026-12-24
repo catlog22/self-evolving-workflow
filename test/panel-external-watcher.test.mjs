@@ -1,5 +1,6 @@
 import { strict as assert } from 'node:assert';
-import { existsSync, mkdirSync, mkdtempSync, realpathSync, rmSync, watch, writeFileSync } from 'node:fs';
+import { EventEmitter } from 'node:events';
+import { existsSync, mkdirSync, mkdtempSync, realpathSync, renameSync, rmSync, watch, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import test from 'node:test';
@@ -184,8 +185,9 @@ test('PanelExternalStateWatcher falls back cleanly when recursive fs.watch is un
   watcher.start();
   assert.equal(watcher.isActive(), true);
   assert.ok(watcher.getActiveWatchCount() >= 2);
+  await sleep(100);
 
-  // Write nested artifact under runs/ which non-recursive watch alone wouldn't see
+  // Write nested artifact under runs/ after initial async baseline settles
   writeFileSync(join(runsOut, 'task-summary.json'), JSON.stringify({ done: true }), 'utf8');
 
   const deadline = Date.now() + 2_500;
@@ -442,3 +444,213 @@ test('external watcher follows workspace switch and releases handles on SSE disc
   rmSync(ws2, { recursive: true, force: true, ...RM_RETRY_OPTIONS });
   assert.equal(existsSync(ws2), false);
 });
+
+test('incremental runs fallback scan covers nested files beyond per-tick budget', async t => {
+  const root = makeTempDir(t, 'evolve-fallback-budget-');
+  const runsRoot = join(root, '.evolve', 'runs');
+  for (let i = 0; i < 12; i += 1) {
+    const outDir = join(runsRoot, `wf-${String(i).padStart(2, '0')}`, 'run-01', 'outputs');
+    mkdirSync(outDir, { recursive: true });
+    writeFileSync(join(outDir, 'report.md'), `initial-${i}`, 'utf8');
+  }
+
+  const emitted = [];
+  const fakeWatch = (dir, options, listener) => {
+    if (options && typeof options === 'object' && options.recursive) {
+      const err = new Error('recursive watch not supported on this platform');
+      err.code = 'ERR_FEATURE_UNAVAILABLE_ON_PLATFORM';
+      throw err;
+    }
+    return watch(dir, options, listener);
+  };
+
+  const watcher = new PanelExternalStateWatcher(root, {
+    debounceMs: 40,
+    fallbackPollMs: 30,
+    fallbackScanBudget: 8,
+    watchImpl: fakeWatch,
+    onMutation: event => emitted.push(event),
+  });
+  t.after(() => watcher.close());
+
+  watcher.start();
+  await sleep(300);
+  assert.equal(emitted.length, 0, 'Baseline seeding should not emit spurious mutations');
+
+  // Modify a deep file in the final session directory beyond an 8-entry per-tick budget
+  const deepTarget = join(runsRoot, 'wf-11', 'run-01', 'outputs', 'report.md');
+  writeFileSync(deepTarget, 'updated-deep-content-11', 'utf8');
+
+  const deadline = Date.now() + 3_000;
+  while (Date.now() < deadline && emitted.length === 0) {
+    await sleep(50);
+  }
+  assert.ok(emitted.length >= 1, 'Expected incremental fallback scan to reach wf-11 nested report.md');
+  assert.equal(emitted[0].path, '/api/v1/sessions/external');
+});
+
+test('external write during self-write cooldown is deferred instead of dropped', async t => {
+  const root = makeTempDir(t, 'evolve-cooldown-defer-');
+  const globalRoot = makeTempDir(t, 'evolve-cooldown-global-');
+
+  const handle = createPanelServer(root, {
+    host: '127.0.0.1',
+    port: 0,
+    globalRoot,
+    externalWatcherDebounceMs: 80,
+    externalWatcherCooldownMs: 350,
+  });
+  t.after(() => handle.close());
+  const { url, token } = await handle.start();
+
+  const sse = await connectSse(url, token);
+  t.after(() => sse.close());
+
+  const before = sse.events.length;
+  const added = await apiJson(url, token, '/api/v1/kb/episodic', {
+    method: 'POST',
+    body: JSON.stringify({
+      content: 'Panel write that initiates cooldown window.',
+      type: 'work_fact',
+      scene: 'test',
+    }),
+  });
+  assert.equal(added.status, 200, added.raw);
+
+  await sse.waitFor(e => e.event === 'mutation' && e.data?.path === '/api/v1/kb/episodic', 2_000, before);
+
+  // Simulate a genuinely NEW external write inside the 350ms cooldown window
+  await sleep(60);
+  writeFileSync(join(root, '.evolve', 'memory.db-wal'), 'external-wal-frame-during-cooldown', 'utf8');
+
+  // Must still be delivered once cooldown elapses rather than silently lost
+  const deferredEvt = await sse.waitFor(
+    e => e.event === 'mutation' && e.data?.path === '/api/v1/kb/external' && e.data?.source === 'fs-watch',
+    3_000,
+    before,
+  );
+  assert.equal(deferredEvt.data.source, 'fs-watch');
+});
+
+test('legacy .agent-memory storage and mixed workspaces emit only for active non-shadowed databases', async t => {
+  const root = makeTempDir(t, 'evolve-legacy-watch-');
+  const legacyDir = join(root, '.agent-memory');
+  const evolveDirPath = join(root, '.evolve');
+  mkdirSync(legacyDir, { recursive: true });
+  mkdirSync(evolveDirPath, { recursive: true });
+
+  // Mixed workspace: memory.db migrated to .evolve, workflow.db still in .agent-memory
+  writeFileSync(join(evolveDirPath, 'memory.db'), 'migrated-memory-db', 'utf8');
+  writeFileSync(join(legacyDir, 'workflow.db'), 'legacy-workflow-db', 'utf8');
+  writeFileSync(join(legacyDir, 'memory.db'), 'stale-legacy-memory-db', 'utf8');
+
+  const emitted = [];
+  const watcher = new PanelExternalStateWatcher(root, {
+    debounceMs: 60,
+    onMutation: event => emitted.push(event),
+  });
+  t.after(() => watcher.close());
+  watcher.start();
+  await sleep(100);
+
+  // Stale legacy memory.db (shadowed by .evolve/memory.db) should be ignored
+  writeFileSync(join(legacyDir, 'memory.db-wal'), 'stale-wal-write', 'utf8');
+  await sleep(200);
+  assert.equal(emitted.filter(e => e.path === '/api/v1/kb/external').length, 0);
+
+  // Active legacy workflow.db must trigger /api/v1/sessions/external
+  writeFileSync(join(legacyDir, 'workflow.db-wal'), 'active-legacy-wal-write', 'utf8');
+  const deadline = Date.now() + 2_500;
+  while (Date.now() < deadline && !emitted.some(e => e.path === '/api/v1/sessions/external')) {
+    await sleep(50);
+  }
+  assert.ok(emitted.some(e => e.path === '/api/v1/sessions/external'), 'Expected legacy workflow.db-wal to emit mutation');
+});
+
+test('directory disappearance invalidates categories and directory replacement reattaches watchers', async t => {
+  const root = makeTempDir(t, 'evolve-dir-replace-');
+  const evolveDirPath = join(root, '.evolve');
+  const backupDirPath = join(root, '.evolve-backup');
+  mkdirSync(evolveDirPath, { recursive: true });
+  writeFileSync(join(evolveDirPath, 'workflow.db'), 'orig-db', 'utf8');
+
+  const emitted = [];
+  const watcher = new PanelExternalStateWatcher(root, {
+    debounceMs: 60,
+    onMutation: event => emitted.push(event),
+  });
+  t.after(() => watcher.close());
+  watcher.start();
+  await sleep(100);
+
+  // 1. Rename .evolve away -> must emit invalidation
+  renameSync(evolveDirPath, backupDirPath);
+  const disappearDeadline = Date.now() + 2_500;
+  while (Date.now() < disappearDeadline && !emitted.some(e => e.path === '/api/v1/sessions/external')) {
+    await sleep(50);
+  }
+  assert.ok(emitted.some(e => e.path === '/api/v1/sessions/external'), 'Expected invalidation when .evolve disappears');
+
+  // 2. Recreate .evolve at the same path and write inside the replacement -> must reattach & detect
+  mkdirSync(evolveDirPath, { recursive: true });
+  await sleep(200);
+  const countBeforeNewWrite = emitted.length;
+  writeFileSync(join(evolveDirPath, 'memory.db-wal'), 'new-evolve-mem-wal', 'utf8');
+  const reattachDeadline = Date.now() + 2_500;
+  while (Date.now() < reattachDeadline && !emitted.slice(countBeforeNewWrite).some(e => e.path === '/api/v1/kb/external')) {
+    await sleep(50);
+  }
+  assert.ok(
+    emitted.slice(countBeforeNewWrite).some(e => e.path === '/api/v1/kb/external'),
+    'Expected reattached watcher on replaced .evolve to detect memory.db-wal write',
+  );
+});
+
+test('null filename watch callbacks fall back to SQLite fingerprint checks without false positives', async t => {
+  const root = makeTempDir(t, 'evolve-null-fn-');
+  const evolveDirPath = join(root, '.evolve');
+  const codegraphDirPath = join(root, '.codegraph');
+  mkdirSync(evolveDirPath, { recursive: true });
+  mkdirSync(codegraphDirPath, { recursive: true });
+  writeFileSync(join(evolveDirPath, 'workflow.db'), 'wf-v1', 'utf8');
+  writeFileSync(join(codegraphDirPath, 'codegraph.db'), 'cg-v1', 'utf8');
+
+  const callbacks = new Map();
+  const mockWatch = (dir, _options, listener) => {
+    const emitter = new EventEmitter();
+    emitter.close = () => { callbacks.delete(dir); };
+    callbacks.set(dir, listener);
+    return emitter;
+  };
+
+  const emitted = [];
+  const watcher = new PanelExternalStateWatcher(root, {
+    debounceMs: 40,
+    watchImpl: mockWatch,
+    onMutation: event => emitted.push(event),
+  });
+  t.after(() => watcher.close());
+  watcher.start();
+
+  const evolveListener = callbacks.get(evolveDirPath);
+  const cgListener = callbacks.get(codegraphDirPath);
+  assert.ok(evolveListener && cgListener);
+
+  // Null filename with NO underlying change must NOT emit
+  evolveListener('change', null);
+  cgListener('change', null);
+  await sleep(120);
+  assert.equal(emitted.length, 0);
+
+  // Null filename AFTER real writes must detect both DB changes via fingerprints
+  writeFileSync(join(evolveDirPath, 'workflow.db-wal'), 'wf-wal-change', 'utf8');
+  writeFileSync(join(codegraphDirPath, 'codegraph.db-wal'), 'cg-wal-change', 'utf8');
+  evolveListener('change', null);
+  cgListener('change', null);
+  await sleep(120);
+
+  const paths = new Set(emitted.map(e => e.path));
+  assert.ok(paths.has('/api/v1/sessions/external'));
+  assert.ok(paths.has('/api/v1/code/external'));
+});
+

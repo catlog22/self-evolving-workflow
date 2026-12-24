@@ -293,23 +293,31 @@ export function createPanelServer(root: string, options: PanelHttpServerOptions 
       }
 
       const body = req.method === 'POST' ? await readJsonBody(req) : undefined;
+      const requestedWs = (typeof body?.workspace === 'string' && body.workspace.trim())
+        || qStr(url, 'workspace');
+      const workspaceBeforeDispatch = services.manager.getRoot();
+      let targetWorkspace = workspaceBeforeDispatch;
+      if (requestedWs && url.pathname !== '/api/v1/workspaces/select') {
+        try {
+          targetWorkspace = services.manager.resolveWorkspace(requestedWs);
+        } catch {
+          // Let dispatcher validate and return a 400 InputError
+          targetWorkspace = workspaceBeforeDispatch;
+        }
+      }
       const result = await dispatcher.dispatch({
         method: req.method,
         path: url.pathname,
         query: url,
         body,
+        ...(url.pathname !== '/api/v1/workspaces/select' && !requestedWs
+          ? { workspace: workspaceBeforeDispatch }
+          : {}),
       });
       if (result.status === 200 && result.mutated) {
-        const requestedWs = (typeof body?.workspace === 'string' && body.workspace.trim())
-          || qStr(url, 'workspace');
-        let mutatedWorkspace = services.manager.getRoot();
-        if (requestedWs) {
-          try {
-            mutatedWorkspace = services.manager.resolveWorkspace(requestedWs);
-          } catch {
-            mutatedWorkspace = services.manager.getRoot();
-          }
-        }
+        const mutatedWorkspace = url.pathname === '/api/v1/workspaces/select'
+          ? services.manager.getRoot()
+          : targetWorkspace;
         externalWatcher.recordSelfMutation(
           mutatedWorkspace,
           categoriesForPanelMutationPath(url.pathname, body),
