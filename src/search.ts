@@ -421,7 +421,7 @@ function rerankEpisodic<T extends KnowledgeRecord & { score: number }>(
   for (const term of query.split(/\s+/)) {
     const lower = term.toLowerCase();
     if (term.length < 2 || STOP_WORDS.has(lower)) continue;
-    terms.set(lower, terms.get(lower) || /[_\u3400-\u9fff]|[A-Z][a-z]|[a-z]-[a-z]|\d[a-zA-Z]|[a-zA-Z]\d/.test(term));
+    terms.set(lower, terms.get(lower) || /[_\u3400-\u9fff]|[a-z][A-Z]|[A-Z]{2}[a-z]|[a-z]-[a-z]|\d[a-zA-Z]|[a-zA-Z]\d/.test(term));
   }
   if (!terms.size || hits.length < 2) return hits;
   const positions: number[] = [];

@@ -1888,6 +1888,7 @@ export class MemoryStore {
           if (item.recordKind !== 'fuzzy') return item;
           const sub = await this.search(text, {
             withinFuzzyId: item.id,
+            qualifiedSuffix: options.qualifiedSuffix,
             limit: expandLimit,
             trackUsage: false,
             applyDecay: options.applyDecay,

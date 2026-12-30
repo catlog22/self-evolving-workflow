@@ -475,10 +475,32 @@ test('context does not let a partial English token or a lone generic match displ
       pagination: { nextPage: null },
     }),
   };
-  const result = await unifiedSearch({ kb }, 'queue manifest scope deployment resolver', {
-    mode: 'context', from: 'kb', kind: 'episodic', trackUsage: false,
-  });
-  assert.equal(result.episodic[0].id, '0');
+  const first = async term => {
+    const result = await unifiedSearch({ kb }, term + ' manifest scope deployment resolver', {
+      mode: 'context', from: 'kb', kind: 'episodic', limit: 1, trackUsage: false,
+    });
+    return result.episodic[0].id;
+  };
+  for (const term of ['queue', 'Queue', 'QUEUE']) assert.equal(await first(term), '0', term);
+  for (const term of ['workerQueue', 'WorkerQueue']) assert.equal(await first(term), '1', term);
+});
+
+test('context expands folded members through the same qualified suffix as their parent', async t => {
+  const { memory } = await fixture(t);
+  const kb = new KnowledgeStore([{ scope: 'project', memory }]);
+  const name = 'runtime.flags.worker_pool_v2';
+  await memory.create({ id: 'parent', content: name, recordKind: 'fuzzy', tier: 'fuzzy', topic: 'workers' });
+  await memory.create({ id: 'one', content: 'first ' + name });
+  await memory.create({ id: 'two', content: 'second ' + name });
+  await memory.create({ id: 'other', content: 'runtime.flags.worker_pool_v20' });
+  memory.linkFuzzyMembers('parent', ['one', 'two', 'other'], { foldMembers: true });
+  for (const query of [name, 'worker_pool_v2']) {
+    const result = await unifiedSearch({ kb }, query, {
+      mode: 'context', from: 'kb', kind: 'episodic', expandFuzzy: true, trackUsage: false,
+    });
+    const parent = result.episodic.find(hit => hit.id === 'parent');
+    assert.deepEqual(parent?.expandedMembers?.map(hit => hit.id).sort(), ['one', 'two'], query);
+  }
 });
 
 test('context retries missing snake_case literals only at a qualified name boundary', async t => {
