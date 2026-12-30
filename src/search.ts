@@ -17,6 +17,7 @@ function warnSkippedCodeSearch(error: unknown): void {
 }
 import { InputError, NotFoundError, pageOffset, pagination, requireText, searchLimit } from './common.js';
 import type { KnowledgeFilters, KnowledgeKind, KnowledgeRecord, KnowledgeStore } from './kb.js';
+import { isQualifiedSuffixQuery } from './memory-evidence.js';
 import type { MemorySearchOptions, MemoryStore } from './memory.js';
 import type { Wiki, WikiSearchOptions } from './wiki.js';
 import type { WikiCategory, WikiContext } from './wiki-entry.js';
@@ -24,6 +25,7 @@ import type { KnowledgeReads } from './knowledge-reads.js';
 import { recordQueryAndHits, type QueryReturnedItem } from './knowledge-telemetry.js';
 import { rrfMerge } from './upstream/search-utils.js';
 import { applyBoundedExploration } from './knowledge-decay.js';
+import { tokenizeForFts } from './upstream/tokenize.js';
 import { STOP_WORDS, WIKI_TOKEN_SPLIT_REGEX, tokenizeWiki } from './wiki-tokens.js';
 
 export interface SearchSources {
@@ -385,6 +387,82 @@ export function computeQueryCoverageFactor(
   return 0.45 + 0.55 * coverage;
 }
 
+// 只翻译独立的工程术语，避免拆开 API 名称、路径或配置键。
+const engineeringTerms = new Map(Object.entries({
+  authentication: '认证', authorization: '授权', permission: '权限', privacy: '隐私',
+  database: '数据库', migration: '迁移', schema: '表结构', index: '索引',
+  compatibility: '兼容', dependency: '依赖', configuration: '配置', version: '版本',
+  network: '网络', connection: '连接', timeout: '超时', retry: '重试',
+  cache: '缓存', invalidation: '失效', memory: '内存', leak: '泄漏',
+  concurrency: '并发', thread: '线程', deadlock: '死锁', crash: '崩溃',
+  build: '构建', deployment: '部署', rollback: '回滚', release: '发布',
+  performance: '性能', latency: '延迟', startup: '启动', storage: '存储',
+}));
+
+function missingTranslations(query: string, hits: KnowledgeRecord[], limit: number): string[] {
+  if (hits.length >= limit || !/^[a-z\s]+$/i.test(query)) return [];
+  const words = new Set(query.toLowerCase().split(/\s+/));
+  const bodies = hits.map(hit => hit.content.toLowerCase());
+  const missing: string[] = [];
+  for (const word of words) {
+    const translation = engineeringTerms.get(word);
+    if (!translation) continue;
+    const pattern = new RegExp('\\b' + word + '\\b');
+    if (!bodies.some(body => pattern.test(body) || body.includes(translation))) missing.push(translation);
+  }
+  return missing.length >= 2 ? missing : [];
+}
+
+// 只在上下文首屏用正文区分强弱匹配，不改变跨来源融合分数或追加数据库读取。
+function rerankEpisodic<T extends KnowledgeRecord & { score: number }>(
+  hits: T[], query: string, eligible: (hit: T, index: number) => boolean,
+): T[] {
+  const terms = new Map<string, boolean>();
+  for (const term of query.split(/\s+/)) {
+    const lower = term.toLowerCase();
+    if (term.length < 2 || STOP_WORDS.has(lower)) continue;
+    terms.set(lower, terms.get(lower) || /[_\u3400-\u9fff]|[A-Z][a-z]|[a-z]-[a-z]|\d[a-zA-Z]|[a-zA-Z]\d/.test(term));
+  }
+  if (!terms.size || hits.length < 2) return hits;
+  const positions: number[] = [];
+  const candidates = hits.slice(0, searchLimit()).flatMap((hit, index) => {
+    if (!eligible(hit, index)) return [];
+    positions.push(index);
+    return [{ hit, body: hit.content.toLowerCase(), weight: 0, matches: 0, specific: false }];
+  });
+  if (candidates.length < 2) return hits;
+  for (const [lower, specific] of terms) {
+    const word = !specific && /^[a-z]+$/.test(lower) ? new RegExp('\\b' + lower + '\\b') : undefined;
+    const matches = candidates.filter(item => word ? word.test(item.body) : item.body.includes(lower));
+    // 完整词没有命中时才使用与全文索引一致的分词。各部分均分原词的投票权。
+    const parts = !matches.length && /^[\p{Script=Han}]{4,}$/u.test(lower)
+      ? [...new Set(tokenizeForFts(lower).split(/\s+/).filter(part => part.length >= 2 && !STOP_WORDS.has(part)))]
+      : [];
+    const groups = parts.length > 1
+      ? parts.map(part => terms.has(part) ? [] : candidates.filter(item => item.body.includes(part)))
+      : [matches];
+    for (const group of groups) {
+      if (!group.length || (terms.size > 1 && group.length * 2 > candidates.length)) continue;
+      const weight = Math.log((candidates.length + 1) / (group.length + 1)) / groups.length;
+      for (const item of group) {
+        item.weight += weight;
+        item.matches++;
+        if (specific) item.specific = true;
+      }
+    }
+  }
+  // 以融合分为基准，单个普通英文词不足以推翻原排序。按窗口中的最高权重归一化，限制加分。
+  const maxWeight = Math.max(1, ...candidates.map(item => item.weight));
+  const score = (item: typeof candidates[number]) => {
+    if (terms.size > 1 && item.matches < 2 && !item.specific) return item.hit.score;
+    return item.hit.score + hits[0].score * item.weight / maxWeight;
+  };
+  candidates.sort((a, b) => score(b) - score(a));
+  const result = hits.slice();
+  positions.forEach((position, i) => { result[position] = candidates[i].hit; });
+  return result;
+}
+
 function hitKey(hit: UnifiedSearchHit): string {
   return `${hit.kind}:${hit.id}`;
 }
@@ -648,6 +726,27 @@ export async function unifiedSearch(
       results.push(...result.results);
       if (result.pagination.nextPage === null) break;
     }
+    // 仅当所有作用域都没有精确结果时，才按配置项末段补查。
+    if (mode === 'context' && kind === 'episodic' && !results.length && isQualifiedSuffixQuery(text)) {
+      const fallback = await sources.kb.search(text, { ...filters, qualifiedSuffix: true, graphHops: 0 });
+      results.push(...fallback.results);
+    }
+    if (mode === 'context' && kind === 'episodic') {
+      const capacity = Math.min(limit, searchLimit());
+      const translations = missingTranslations(text, results, capacity);
+      if (translations.length) {
+        const extra = await sources.kb.search(translations.join(' '), { ...filters, graphHops: 0 });
+        // 只填空位。优先覆盖多个概念的记录，只有单词命中时最多补一条。
+        const matches = extra.results
+          .filter(hit => !results.some(item => item.id === hit.id))
+          .map(hit => ({ hit, count: translations.filter(term => hit.content.includes(term)).length }))
+          .filter(item => item.count > 0)
+          .sort((a, b) => b.count - a.count);
+        const strong = matches.filter(item => item.count >= 2);
+        const supplement = strong.length ? strong : matches.slice(0, 1);
+        results.push(...supplement.slice(0, capacity - results.length).map(item => item.hit));
+      }
+    }
     const ranked = kind === 'episodic' && preferredMemoryTypes?.length
       ? prioritizeMemoryHits(results.map(hit => ({ ...hit, type: hit.type ?? '' })), preferredMemoryTypes)
       : results;
@@ -824,13 +923,18 @@ export async function unifiedSearch(
     seenEpisodic.add(key);
     return true;
   });
-  const rankedEpisodic = (hitCounts?.size
+  const exploredEpisodic = hitCounts?.size
     ? applyBoundedExploration(dedupedEpisodic, {
         limit, page: 1, getId: hitKey, getScore: hit => hit.score, searchHits: hitCounts,
         minRelevanceRatio: EXPLORE_MIN_RELEVANCE_RATIO,
         isEligible: isExploreEligible,
       })
-    : dedupedEpisodic).slice(0, limit);
+    : dedupedEpisodic;
+  // 保留显式类型偏好与探索交换的两个位置，小 limit 也从默认窗口选取。
+  const rankedEpisodic = (preferredMemoryTypes?.length
+    ? exploredEpisodic
+    : rerankEpisodic(exploredEpisodic, text, (hit, index) =>
+        hit === dedupedEpisodic[index] && isExploreEligible(hit))).slice(0, limit);
   const rankedCodeHits = merged.filter((hit): hit is UnifiedCodeHit => hit.source === 'code').slice(0, limit);
   const budgeted = resolvedBudgetChars !== undefined
     ? applyUnifiedContextBudget({

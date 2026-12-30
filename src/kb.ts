@@ -77,6 +77,7 @@ export interface KnowledgeMutationOptions {
 }
 
 export interface KnowledgeFilters {
+  qualifiedSuffix?: boolean;
   scope?: KnowledgeScope;
   kind?: KnowledgeKind;
   storageKind?: KnowledgeStorageKind;
@@ -1171,6 +1172,7 @@ export class KnowledgeStore {
         const layerMemHits: KnowledgeRecord[] = [];
         for (let memPage = 1; ; memPage++) {
           const batch = await layer.memory.search(text, {
+            qualifiedSuffix: filters.qualifiedSuffix,
             limit: 100,
             page: memPage,
             type: filters.type,
