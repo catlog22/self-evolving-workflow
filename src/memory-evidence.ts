@@ -23,6 +23,11 @@ export function exactMemoryValues(text: string): string[] {
   return [...values];
 }
 
+// 只在精确索引处理的单个下划线标识符上尝试限定名末段匹配。
+export function isQualifiedSuffixQuery(text: string): boolean {
+  return /^[a-z][a-z0-9]*_[a-z0-9_]+$/i.test(text) && exactMemoryValues(text).includes(text);
+}
+
 function deriveOccurredAt(messages: readonly ConversationMessage[]): string | undefined {
   let earliest = Number.POSITIVE_INFINITY;
   for (const message of messages) {

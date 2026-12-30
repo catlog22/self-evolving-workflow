@@ -423,3 +423,178 @@ test('a category hint never displaces a more specific path constraint', async t 
   assert.deepEqual(result.constraints.map(hit => hit.id), ['entries/z-path']);
   assert.deepEqual(result.constraints_omitted.map(hit => hit.id), ['entries/a-tests']);
 });
+
+test('context promotes rare literal evidence in episodic bodies before truncation, without changing merged order', async () => {
+  const kb = {
+    search: async () => ({
+      results: ['queue worker timeout', 'queue worker retry', 'queue worker ' + 'detail '.repeat(80) + 'Lease_Expired']
+        .map((content, index) => ({
+          id: 'item' + index, rawId: 'item' + index, source: 'kb', kind: 'episodic',
+          status: 'active', scope: 'project', content, snippet: 'queue worker', hop: 1,
+        })),
+      pagination: { nextPage: null },
+    }),
+  };
+  const options = { from: 'kb', kind: 'episodic', trackUsage: false };
+  const query = 'queue worker lease_expired';
+  const ids = hits => hits.map(hit => hit.id);
+  const original = ['item0', 'item1', 'item2'];
+  assert.deepEqual(ids((await unifiedSearch({ kb }, query, options)).results), original);
+  const context = async (text, extra = {}) => ids((await unifiedSearch({ kb }, text,
+    { ...options, mode: 'context', ...extra })).episodic);
+  assert.deepEqual(await context(query), ['item2', 'item0', 'item1']);
+  assert.deepEqual(await context(query, { limit: 1 }), ['item2']);
+  assert.deepEqual(await context('queue worker'), original);
+  assert.deepEqual(await context(query, { preferredMemoryTypes: ['correction'] }), original);
+  kb.getFeedbackPenalties = () => new Map([['episodic:item2', 0.4]]);
+  assert.deepEqual(await context(query), original);
+});
+
+test('context keeps the exploration slot when a rare term matches a displaced item', async () => {
+  const results = ['queue', 'queue', 'queue', 'rare', 'queue'].map((term, index) => ({
+    id: 'mem' + index, rawId: 'mem' + index, source: 'kb', kind: 'episodic',
+    status: 'active', scope: 'project', content: term + ' note ' + index, hop: 1,
+  }));
+  const kb = {
+    search: async () => ({ results, pagination: { nextPage: null } }),
+    getSearchHitCounts: () => new Map(results.map((hit, i) => ['episodic:' + hit.id, i === 4 ? 1 : 5])),
+  };
+  const result = await unifiedSearch({ kb }, 'queue rare', {
+    mode: 'context', kind: 'episodic', from: 'kb', limit: 4, trackUsage: false,
+  });
+  assert.deepEqual(result.episodic.map(hit => hit.id), ['mem0', 'mem1', 'mem2', 'mem4']);
+});
+
+test('context does not let a partial English token or a lone generic match displace stronger fusion evidence', async () => {
+  const kb = {
+    search: async () => ({
+      results: ['基线', 'workerqueue manifesting', 'model scope'].map((content, i) => ({
+        id: String(i), rawId: String(i), source: 'kb', kind: 'episodic', content, hop: 1,
+        status: 'active', scope: 'project',
+      })),
+      pagination: { nextPage: null },
+    }),
+  };
+  const first = async term => {
+    const result = await unifiedSearch({ kb }, term + ' manifest scope deployment resolver', {
+      mode: 'context', from: 'kb', kind: 'episodic', limit: 1, trackUsage: false,
+    });
+    return result.episodic[0].id;
+  };
+  for (const term of ['queue', 'Queue', 'QUEUE']) assert.equal(await first(term), '0', term);
+  for (const term of ['workerQueue', 'WorkerQueue']) assert.equal(await first(term), '1', term);
+});
+
+test('context expands folded members through the same qualified suffix as their parent', async t => {
+  const { memory } = await fixture(t);
+  const kb = new KnowledgeStore([{ scope: 'project', memory }]);
+  const name = 'runtime.flags.worker_pool_v2';
+  await memory.create({ id: 'parent', content: name, recordKind: 'fuzzy', tier: 'fuzzy', topic: 'workers' });
+  await memory.create({ id: 'one', content: 'first ' + name });
+  await memory.create({ id: 'two', content: 'second ' + name });
+  await memory.create({ id: 'other', content: 'runtime.flags.worker_pool_v20' });
+  memory.linkFuzzyMembers('parent', ['one', 'two', 'other'], { foldMembers: true });
+  for (const query of [name, 'worker_pool_v2']) {
+    const result = await unifiedSearch({ kb }, query, {
+      mode: 'context', from: 'kb', kind: 'episodic', expandFuzzy: true, trackUsage: false,
+    });
+    const parent = result.episodic.find(hit => hit.id === 'parent');
+    assert.deepEqual(parent?.expandedMembers?.map(hit => hit.id).sort(), ['one', 'two'], query);
+  }
+});
+
+test('context retries missing snake_case literals only at a qualified name boundary', async t => {
+  const { memory } = await fixture(t);
+  const kb = new KnowledgeStore([{ scope: 'project', memory }]);
+  const query = 'worker_pool_v2';
+  const options = { from: 'kb', mode: 'context', kind: 'episodic', trackUsage: false, hop: 0 };
+  await memory.put({ id: 'qualified', content: 'runtime.flags.worker_pool_v2', scene: 'debug' });
+  await memory.put({ id: 'other', content: 'runtime.worker_pool_v20 feature.my_worker_pool_v2 /tmp/file.worker_pool_v2' });
+  const ids = async extra => (await unifiedSearch({ kb }, query, { ...options, ...extra })).episodic.map(hit => hit.id);
+  assert.deepEqual(await ids(), ['qualified']);
+  assert.deepEqual(await ids({ task: 'review' }), []);
+  assert.deepEqual((await unifiedSearch({ kb }, query, { ...options, mode: 'merged' })).results, []);
+  await memory.put({ id: 'direct', content: query });
+  assert.deepEqual(await ids(), ['direct']);
+  assert.deepEqual(await ids({ task: 'debug' }), ['qualified']);
+});
+
+test('context preserves a strong fusion lead when a weaker candidate matches one more term', async () => {
+  const kb = {
+    search: async () => ({
+      results: ['queue worker', ...Array.from({ length: 8 }, (_, i) => 'other ' + i), 'queue worker retry']
+        .map((content, i) => ({
+          id: String(i), rawId: String(i), source: 'kb', kind: 'episodic', content,
+          status: 'active', scope: 'project', hop: 1,
+        })),
+      pagination: { nextPage: null },
+    }),
+  };
+  const result = await unifiedSearch({ kb }, 'queue worker retry', {
+    mode: 'context', from: 'kb', kind: 'episodic', trackUsage: false,
+  });
+  assert.deepEqual(result.episodic.slice(0, 2).map(hit => hit.id), ['0', '9']);
+});
+
+test('a common project identifier alone cannot outrank the original multi-term match', async () => {
+  const kb = {
+    search: async () => ({
+      results: ['配置变更校验', 'BuildTool notes', 'BuildTool docs', 'BuildTool release']
+        .map((content, i) => ({
+          id: String(i), rawId: String(i), source: 'kb', kind: 'episodic', content, hop: 1,
+          status: 'active', scope: 'project',
+        })),
+      pagination: { nextPage: null },
+    }),
+  };
+  const result = await unifiedSearch({ kb }, 'BuildTool dependency guard', {
+    mode: 'context', from: 'kb', kind: 'episodic', trackUsage: false,
+  });
+  assert.equal(result.episodic[0].id, '0');
+});
+
+test('context uses segmented evidence when a Chinese compound has no literal match', async () => {
+  const kb = {
+    search: async () => ({
+      results: ['日志服务配置', '日志服务统计', '日志服务异常', '连接被关闭，随后发生超时']
+        .map((content, i) => ({
+          id: String(i), rawId: String(i), source: 'kb', kind: 'episodic', content, hop: 1,
+          status: 'active', scope: 'project',
+        })),
+      pagination: { nextPage: null },
+    }),
+  };
+  const options = { mode: 'context', from: 'kb', kind: 'episodic', trackUsage: false };
+  const result = await unifiedSearch({ kb }, '日志服务 连接超时', options);
+  assert.equal(result.episodic[0].id, '3');
+});
+
+test('context can supplement sparse English searches with scoped Chinese engineering terms', async t => {
+  const { memory } = await fixture(t);
+  const kb = new KnowledgeStore([{ scope: 'project', memory }]);
+  await memory.put({ id: 'same', content: '网络连接等待超时，重试成功。', scene: 'debug' });
+  await memory.put({ id: 'other', content: '网络超时', scene: 'review' });
+  const options = { mode: 'context', from: 'kb', kind: 'episodic', task: 'debug', trackUsage: false };
+  const ids = async q => (await unifiedSearch({ kb }, q, options)).episodic.map(hit => hit.id);
+  assert.deepEqual(await ids('network timeout'), ['same']);
+  assert.deepEqual(await ids('network'), []);
+  assert.deepEqual(await ids('network_timeout_v2'), []);
+  assert.deepEqual((await unifiedSearch({ kb }, 'network timeout', { ...options, mode: 'merged' })).results, []);
+  await memory.put({ id: 'direct', content: 'network timeout in production', scene: 'debug' });
+  assert.deepEqual(await ids('network timeout'), ['direct']);
+});
+
+test('translated matches fill gaps without flooding context with single-word hits', async t => {
+  const { memory } = await fixture(t);
+  const kb = new KnowledgeStore([{ scope: 'project', memory }]);
+  const search = async limit => (await unifiedSearch({ kb }, 'worker network timeout', {
+    mode: 'context', kind: 'episodic', from: 'kb', limit, trackUsage: false,
+  })).episodic.map(hit => hit.id);
+  await memory.put({ id: 'worker', content: 'worker process' });
+  await memory.put({ id: 'network', content: '网络代理' });
+  await memory.put({ id: 'timeout', content: '等待超时' });
+  assert.deepEqual(await search(1), ['worker']);
+  assert.equal((await search(10)).length, 2);
+  await memory.put({ id: 'both', content: '网络请求超时' });
+  assert.deepEqual(await search(10), ['worker', 'both']);
+});

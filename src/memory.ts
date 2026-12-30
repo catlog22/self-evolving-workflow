@@ -7,7 +7,7 @@ import {
   InputError, LEGACY_AGENT_MEMORY_DIR, openDb, pageOffset, pagination,
   requireText, resolveEvolveStorage, searchLimit, transaction,
 } from './common.js';
-import { exactMemoryValues, extractedMemoryId, groundMemories, type GroundedMemory, type MemorySource } from './memory-evidence.js';
+import { isQualifiedSuffixQuery, exactMemoryValues, extractedMemoryId, groundMemories, type GroundedMemory, type MemorySource } from './memory-evidence.js';
 import { formatEvidencePrompt, formatExtractionPrompt, getExtractMemoriesAgentPrompt } from './upstream/l1-extraction.js';
 import { chatWithFormatRetry, extractJsonArrayDetailed, type LlmClient } from './upstream/llm.js';
 import { rrfMerge } from './upstream/search-utils.js';
@@ -166,6 +166,7 @@ export interface MemoryHistoryRecord {
 }
 
 export interface MemorySearchOptions {
+  qualifiedSuffix?: boolean;
   limit?: number;
   page?: number;
   type?: string;
@@ -1887,6 +1888,7 @@ export class MemoryStore {
           if (item.recordKind !== 'fuzzy') return item;
           const sub = await this.search(text, {
             withinFuzzyId: item.id,
+            qualifiedSuffix: options.qualifiedSuffix,
             limit: expandLimit,
             trackUsage: false,
             applyDecay: options.applyDecay,
@@ -1925,14 +1927,20 @@ export class MemoryStore {
       return isWithinFuzzy ? decay : decay * computeTierWeight(item.tier);
     };
     if (isExact) {
-      const indexed = `FROM memory_literals l JOIN memory_records m ON m.key = l.memory_key WHERE l.value = ? AND ${where}`;
+      const suffix = options.qualifiedSuffix && isQualifiedSuffixQuery(text);
+      // GLOB 中下划线是普通字符。排除路径和 URL，同一条记忆最多返回一次。
+      const indexed = suffix
+        ? `FROM memory_records m WHERE m.key IN (
+            SELECT memory_key FROM memory_literals WHERE value GLOB ? AND value NOT GLOB '*[^a-zA-Z0-9_.]*'
+          ) AND ${where}`
+        : `FROM memory_literals l JOIN memory_records m ON m.key = l.memory_key WHERE l.value = ? AND ${where}`;
       const candidateLimit = shouldDecay ? (options.page === undefined ? Math.max(limit * 3, 50) : -1) : take;
       const candidateOffset = shouldDecay ? 0 : offset;
       const rows = db.prepare(`SELECT ${fields} ${indexed} ORDER BY m.priority DESC, m.updated_at DESC, m.id ASC LIMIT ? OFFSET ?`)
-        .all(text, ...args, candidateLimit, candidateOffset) as Row[];
+        .all(suffix ? '?*.' + text : text, ...args, candidateLimit, candidateOffset) as Row[];
       const rawResults = rows.map(row => ({ ...record(row), score: 1 }));
       // 旧条目仍可按其实际存储内容精确检索。
-      if (candidateLimit < 0 || rawResults.length < candidateLimit) {
+      if (!suffix && (candidateLimit < 0 || rawResults.length < candidateLimit)) {
         const indexedCount = candidateOffset && !rows.length
           ? Number(db.prepare(`SELECT count(*) AS count ${indexed}`).get(text, ...args)?.count) : candidateOffset;
         let skip = Math.max(0, candidateOffset - indexedCount);
